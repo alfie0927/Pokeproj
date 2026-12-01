@@ -851,6 +851,8 @@ def test_sheet_plan():
     assert not any(v == "PP-4" for _, _, v in w)                          # not ticked: no new row
     assert (22, 3, 6.2) in w and (22, 4, 6.2) in w                        # gross corrected to net
     assert (24, 1, "Onix 2/2") in w and (24, 3.5) in sells                # added and already sold
+    w2, s2 = sheet.plan([], [it("PP-9", "Ditto 1/1", 6.0, 4.8, 6.0, add=False)], first_row=18)
+    assert (18, 1, "Ditto 1/1") in w2 and (18, 5, "PP-9") in w2 and s2 == [(18, 4.8)]   # sold, not ticked: row added
     assert not any(r == 19 for r, _, _ in w)
     assert sheet.match_key("Kingdra TG03/TG30") == sheet.match_key("Kingdra TG3") == "kingdra tg3"
     assert sheet.card_label({"name": "HPL", "number": "", "title": "Meowth 0207/07 Chinese"}) == "Meowth 0207/07 Chinese"

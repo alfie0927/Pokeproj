@@ -62,7 +62,7 @@ def plan(rows, items, first_row=FIRST_ROW):
     """Pure. rows: the sheet's A..E values from first_row down ([[a, b, c, d, e], ...]).
     Returns (writes [(row, col, value)], sells [(row, net £)]).
     A row tagged with the SKU is this card's row; else the first untagged, unsold row with the same card name is
-    claimed (you typed it in yourself). No row: a new one at the end, only for cards ticked "Add to spreadsheet".
+    claimed (you typed it in yourself). No row: a new one at the end for sold cards and cards ticked "Add to spreadsheet".
     Unsold: C follows the eBay price. Sold with D empty: a sale to enter via Unsold Stuff. A sold row still showing
     the gross price an earlier sync wrote gets the net price instead. Never touches your buy price."""
     tagged = {str(r[4]).strip(): i for i, r in enumerate(rows) if r[4] not in (None, "")}
@@ -75,8 +75,8 @@ def plan(rows, items, first_row=FIRST_ROW):
                       and match_key(r[0]) == match_key(it["name"])), None)
             if i is not None:
                 writes.append((first_row + i, E, it["sku"]))
-        if i is None and not it["add"]:
-            continue
+        if i is None and not it["add"] and it["sold"] is None:
+            continue   # unsold and not ticked: no row. Every sale gets a row, ticked or not.
         if i is None:   # new row
             row, r = end, [it["name"], None, it["listing"], None, it["sku"]]
             writes += [(row, A, it["name"]), (row, E, it["sku"])] + ([(row, C, it["listing"])] if it["listing"] else [])
