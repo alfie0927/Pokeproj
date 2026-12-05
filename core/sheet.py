@@ -55,14 +55,24 @@ def items():
 def match_key(s):
     """Pure. 'Kingdra TG03/TG30' and 'Kingdra TG03' -> 'kingdra tg03'; 'Mega Greninja ex 114/083' == '... 114/83'."""
     s = re.sub(r"/\S*", "", str(s or "").lower())
+    s = re.sub(r"\b(?:svp|mep|swsh|sm|xy|bw|hgss|dp)\s?(?=\d)", "", s)   # promos: 'Oricorio ex MEP024' == '... 024'
     return " ".join(re.sub(r"\b([a-z]*)0+(\d)", r"\1\2", s).split())
+
+
+VARIANT = re.compile(r"\b(?:reverse holo|rev holo|reverse|holo)\b")
+
+
+def loose_key(s):
+    """Pure. match_key without the print variant you sometimes add ('Magnemite 66/109 REV HOLO' == 'Magnemite
+    66/109'); grader and grade still have to match."""
+    return " ".join(VARIANT.sub(" ", match_key(s)).split())
 
 
 def plan(rows, items, first_row=FIRST_ROW):
     """Pure. rows: the sheet's A..E values from first_row down ([[a, b, c, d, e], ...]).
     Returns (writes [(row, col, value)], sells [(row, net £)]).
     A row tagged with the SKU is this card's row; else the first untagged, unsold row with the same card name is
-    claimed (you typed it in yourself). No row: a new one at the end for sold cards and cards ticked "Add to spreadsheet".
+    claimed (you typed it in yourself). No row: a new one at the end, only for cards ticked "Add to spreadsheet".
     Unsold: C follows the eBay price. Sold with D empty: a sale to enter via Unsold Stuff. A sold row still showing
     the gross price an earlier sync wrote gets the net price instead. Never touches your buy price."""
     tagged = {str(r[4]).strip(): i for i, r in enumerate(rows) if r[4] not in (None, "")}
@@ -70,13 +80,21 @@ def plan(rows, items, first_row=FIRST_ROW):
     end = first_row + max([i for i, r in enumerate(rows) if any(v not in (None, "") for v in r)], default=-1) + 1
     for it in items:
         i = tagged.get(it["sku"])
-        if i is None and (it["add"] or it["sold"] is not None):
-            i = next((j for j, r in enumerate(rows) if j not in claimed and r[4] in (None, "") and r[3] in (None, "")
-                      and match_key(r[0]) == match_key(it["name"])), None)
+        if i is None and it["sold"] is not None:   # already entered (its tag lost): the row showing this very sale
+            same = lambda v: isinstance(v, (int, float)) and any(abs(v - x) < 0.006 for x in (it["sold"], it["gross"]) if x)
+            i = next((j for j, r in enumerate(rows) if j not in claimed and r[4] in (None, "") and same(r[3])
+                      and loose_key(r[0]) == loose_key(it["name"])), None)
             if i is not None:
                 writes.append((first_row + i, E, it["sku"]))
-        if i is None and not it["add"] and it["sold"] is None:
-            continue   # unsold and not ticked: no row. Every sale gets a row, ticked or not.
+        if i is None and (it["add"] or it["sold"] is not None):
+            free = [j for j, r in enumerate(rows) if j not in claimed and r[4] in (None, "") and r[3] in (None, "")]
+            i = next((j for j in free if match_key(rows[j][0]) == match_key(it["name"])), None)   # exact name first
+            if i is None:
+                i = next((j for j in free if loose_key(rows[j][0]) == loose_key(it["name"])), None)
+            if i is not None:
+                writes.append((first_row + i, E, it["sku"]))
+        if i is None and not it["add"]:
+            continue   # not ticked and no row for this card in the sheet: left alone (reported by sync)
         if i is None:   # new row
             row, r = end, [it["name"], None, it["listing"], None, it["sku"]]
             writes += [(row, A, it["name"]), (row, E, it["sku"])] + ([(row, C, it["listing"])] if it["listing"] else [])
@@ -152,7 +170,11 @@ def sync():
         finally:
             pythoncom.CoUninitialize()
     n_rows = len({r for r, _, _ in writes} | {r for r, _ in sells})
+    found = {str(r[4]).strip() for r in rows if r[4]} | {v for _, c, v in writes if c == E}
+    missing = [it["name"] for it in its if it["sold"] is not None and it["sku"] not in found]
     msg = (f"Spreadsheet: {n_rows} row(s) updated, {len(sells)} sale(s) entered"
+           + (f"; {len(missing)} sold card(s) have no unsold row with that name in the sheet: "
+              + ", ".join(missing[:8]) + ("…" if len(missing) > 8 else "") if missing else "")
            + ("" if opened or not (writes or sells) else " (written into your open workbook: save it in Excel)"))
     db.set_setting("sheet_last", {"at": datetime.datetime.now().isoformat(timespec="seconds"), "msg": msg})
     return msg

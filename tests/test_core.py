@@ -852,7 +852,20 @@ def test_sheet_plan():
     assert (22, 3, 6.2) in w and (22, 4, 6.2) in w                        # gross corrected to net
     assert (24, 1, "Onix 2/2") in w and (24, 3.5) in sells                # added and already sold
     w2, s2 = sheet.plan([], [it("PP-9", "Ditto 1/1", 6.0, 4.8, 6.0, add=False)], first_row=18)
-    assert (18, 1, "Ditto 1/1") in w2 and (18, 5, "PP-9") in w2 and s2 == [(18, 4.8)]   # sold, not ticked: row added
+    assert w2 == [] and s2 == []                       # sold, not ticked, no row for it: no new row
+    rows3 = [["Oricorio ex MEP024", None, 12, None, None], ["Magnemite 66/109 REV HOLO", None, 10, None, None],
+             ["Magnemite 66/109", None, 9, None, None], ["Mewtwo V 72/78 ACE 9", None, 50, None, None]]
+    w3, s3 = sheet.plan(rows3, [it("PP-71", "Oricorio ex 024", 11, 11.0, 11.0, add=False),
+                                it("PP-72", "Magnemite 66/109", 10, 10.0, 10.0, add=False),
+                                it("PP-73", "Mewtwo V 072/78 ACE 9", 45, 45.0, 45.0, add=False),
+                                it("PP-74", "Mewtwo V 072/78", 45, 45.0, 45.0, add=False)], first_row=18)
+    assert (18, 11.0) in s3 and (20, 10.0) in s3        # promo prefix; the exact name before the REV HOLO row
+    assert (21, 45.0) in s3 and len(s3) == 3            # graded row only for the graded copy
+    assert not any(v == "PP-74" for _, _, v in w3)
+    # a sale already in the sheet whose tag was lost is recognised, not entered again on another copy
+    rows4 = [["Zapdos ex 202/165", None, 65, 65, None], ["Zapdos ex 202/165", None, 60, None, None]]
+    w4, s4 = sheet.plan(rows4, [it("PP-39", "Zapdos ex 202/165", 65, 65.0, 65.0, add=False)], first_row=18)
+    assert w4 == [(18, 5, "PP-39")] and s4 == []
     assert not any(r == 19 for r, _, _ in w)
     assert sheet.match_key("Kingdra TG03/TG30") == sheet.match_key("Kingdra TG3") == "kingdra tg3"
     assert sheet.card_label({"name": "HPL", "number": "", "title": "Meowth 0207/07 Chinese"}) == "Meowth 0207/07 Chinese"
