@@ -80,21 +80,21 @@ def plan(rows, items, first_row=FIRST_ROW):
     end = first_row + max([i for i, r in enumerate(rows) if any(v not in (None, "") for v in r)], default=-1) + 1
     for it in items:
         i = tagged.get(it["sku"])
-        if i is None and it["sold"] is not None:   # already entered (its tag lost): the row showing this very sale
+        if i is None and not it["add"]:   # ticked cards always get their own new row, even when the name's a dupe
+            if it["sold"] is None:
+                continue   # not ticked, unsold, no row: left alone
             same = lambda v: isinstance(v, (int, float)) and any(abs(v - x) < 0.006 for x in (it["sold"], it["gross"]) if x)
+            # already entered (its tag lost): the row showing this very sale
             i = next((j for j, r in enumerate(rows) if j not in claimed and r[4] in (None, "") and same(r[3])
                       and loose_key(r[0]) == loose_key(it["name"])), None)
-            if i is not None:
-                writes.append((first_row + i, E, it["sku"]))
-        if i is None and (it["add"] or it["sold"] is not None):
-            free = [j for j, r in enumerate(rows) if j not in claimed and r[4] in (None, "") and r[3] in (None, "")]
-            i = next((j for j in free if match_key(rows[j][0]) == match_key(it["name"])), None)   # exact name first
             if i is None:
-                i = next((j for j in free if loose_key(rows[j][0]) == loose_key(it["name"])), None)
-            if i is not None:
-                writes.append((first_row + i, E, it["sku"]))
-        if i is None and not it["add"]:
-            continue   # not ticked and no row for this card in the sheet: left alone (reported by sync)
+                free = [j for j, r in enumerate(rows) if j not in claimed and r[4] in (None, "") and r[3] in (None, "")]
+                i = next((j for j in free if match_key(rows[j][0]) == match_key(it["name"])), None)   # exact name first
+                if i is None:
+                    i = next((j for j in free if loose_key(rows[j][0]) == loose_key(it["name"])), None)
+            if i is None:
+                continue   # sold, not ticked, no row for this card in the sheet: left alone (reported by sync)
+            writes.append((first_row + i, E, it["sku"]))
         if i is None:   # new row
             row, r = end, [it["name"], None, it["listing"], None, it["sku"]]
             writes += [(row, A, it["name"]), (row, E, it["sku"])] + ([(row, C, it["listing"])] if it["listing"] else [])

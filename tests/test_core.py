@@ -845,12 +845,13 @@ def test_sheet_plan():
              it("PP-3", "Gulpin 154/142", 6.0), it("PP-4", "Zubat 1/1", 3.0, add=False),
              it("PP-5", "Eevee 1/1", 8, 6.2, 8.0, add=False), it("PP-6", "Onix 2/2", 5.0, 3.5, 5.0)]
     w, sells = sheet.plan(rows, items, first_row=18)
-    assert (18, 5, "PP-1") in w and (18, 3, 12.0) in w and not any(r == 18 and c == 2 for r, c, _ in w)  # buy kept
+    assert not any(r == 18 for r, _, _ in w)                              # ticked dupe: your Mew row untouched
+    assert (23, 1, "mew 53/108") in w and (23, 5, "PP-1") in w and (23, 3, 12.0) in w   # ...it gets its own row
     assert (21, 3.1) in sells and not any(r == 21 for r, _, _ in w)        # sale goes via Unsold Stuff
-    assert (23, 1, "Gulpin 154/142") in w and (23, 5, "PP-3") in w and (23, 3, 6.0) in w   # new row at the end
+    assert (24, 1, "Gulpin 154/142") in w and (24, 5, "PP-3") in w and (24, 3, 6.0) in w   # new row at the end
     assert not any(v == "PP-4" for _, _, v in w)                          # not ticked: no new row
     assert (22, 3, 6.2) in w and (22, 4, 6.2) in w                        # gross corrected to net
-    assert (24, 1, "Onix 2/2") in w and (24, 3.5) in sells                # added and already sold
+    assert (25, 1, "Onix 2/2") in w and (25, 3.5) in sells                # added and already sold
     w2, s2 = sheet.plan([], [it("PP-9", "Ditto 1/1", 6.0, 4.8, 6.0, add=False)], first_row=18)
     assert w2 == [] and s2 == []                       # sold, not ticked, no row for it: no new row
     rows3 = [["Oricorio ex MEP024", None, 12, None, None], ["Magnemite 66/109 REV HOLO", None, 10, None, None],

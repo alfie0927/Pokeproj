@@ -68,9 +68,11 @@ def upload_panel():
         strategy = c1.radio("Pricing", list(strategies), format_func=strategies.get, horizontal=True,
                             index=list(strategies).index(cur) if cur in strategies else 0)
         pct = c2.number_input("X %", 0.0, 90.0, float(db.setting("pct_below")), 1.0)
-        to_sheet = st.checkbox("Add to spreadsheet", bool(db.setting("sheet_add")),
-                               help="New cards that aren't in your workbook yet get a row on the Pokemon tab "
-                                    "(card name in A, listing price in C). Change it per card in the Sheet column below.")
+        to_sheet = st.checkbox("Add to spreadsheet", bool(db.setting("sheet_add")), key="sheet_add_box",
+                               on_change=lambda: _sheet_all(st.session_state.sheet_add_box),
+                               help="Ticks every draft below and every card you add next: each gets its own new "
+                                    "row on the Pokemon tab when posted (card name in A, listing price in C), even "
+                                    "if the card's already in the sheet. Change it per card in the Sheet column below.")
         files = files or []
         if files and len(files) % 2:
             st.error(f"{len(files)} photos — need an even number (front + back per card).")
@@ -116,6 +118,16 @@ def upload_panel():
             db.set_setting("strategy", strategy)
             db.set_setting("sheet_add", to_sheet)
             process(pairs, strategy, pct, (pre["lang"], pre["id"]) if pre else None, to_sheet)
+
+
+def _sheet_all(on):
+    """The Add to spreadsheet box: set the Sheet tick on every draft not yet on eBay, and remember it."""
+    db.set_setting("sheet_add", on)
+    for r in db.q("SELECT id, status, data_json FROM drafts WHERE status IN ('draft','accepted','failed')"):
+        d = json.loads(r["data_json"] or "{}")
+        if d and bool(d.get("to_sheet")) != on:
+            d["to_sheet"] = on
+            listing.save(r["id"], d, r["status"])
 
 
 def process(pairs, strategy, pct, card=None, to_sheet=False):
