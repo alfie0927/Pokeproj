@@ -58,8 +58,10 @@ class CardRead(BaseModel):
     condition_notes: list[str]
     condition_summary: str
     uncertain_fields: list[str]
+    stamp: Optional[str] = None   # 'Pokemon Center': a stamped copy, priced apart from the plain card
 
 
+PC_STAMP = re.compile(r"pok\S{0,2}mon\s*cent(?:er|re)", re.I)
 GENERIC_NAME = re.compile(r"(image|photo|img|file)?\s*(\(\d+\))?|[0-9a-f-]{8,}", re.I)
 
 
@@ -557,7 +559,11 @@ def parse_lines(lines):
     # copyright year (latest one: '©1995, 96, 98 Nintendo ©1999 Wizards' -> 1999): tells reprinted numbers apart
     years = [int(y) for t, _, cy, _ in lines if cy > 0.8 and COPYRIGHT.search(t) for y in YEAR.findall(t)]
     return {"number": number, "set_codes": codes, "name": name, "graded": bool(graded), "grader": grader,
-            "grade": grade, "cert": cert, "language": lang, "year": max(years) if years else None}
+            "grade": grade, "cert": cert, "language": lang, "year": max(years) if years else None,
+            # 'Pokémon Center' stamp: printed low on the art/attack area; the old trainer card with that name has it
+            # on top, which the name check covers
+            "stamp": "Pokemon Center" if any(cy > 0.4 and PC_STAMP.search(t) for t, _, cy, _ in lines)
+            and not PC_STAMP.search(name) else None}
 
 
 # Grade words on slab labels (PSA, ACE, BGS, CGC...), squashed: 'NM-MT' -> 'NMMT', 'GEM MINT' -> 'GEMMINT'
@@ -1039,4 +1045,5 @@ def _resolve(card, straight, quick=False):
         name_printed=p["name"] or "", number=number, set_code=p["set_codes"][0] if p["set_codes"] else None,
         set_name_en=None, variant="normal", graded=p["graded"], grader=p["grader"], grade=p["grade"],
         cert_number=p["cert"], condition=None if p["graded"] else "NM", condition_notes=[],
-        condition_summary=GENERIC_SUMMARY, uncertain_fields=unsure, candidate_ids=[x["id"] for x in cands])
+        condition_summary=GENERIC_SUMMARY, uncertain_fields=unsure, candidate_ids=[x["id"] for x in cands],
+        stamp=p["stamp"])

@@ -397,7 +397,7 @@ def start_background(interval=60):
                     scan(ocr=bool(db.setting("deal_ocr")))
                     db.set_setting("last_deal_error", "")
                 elif not go:
-                    db.set_setting("last_deal_error", "paused: today's eBay call allowance is used up (resumes tomorrow)")
+                    db.set_setting("last_deal_error", "paused: today's eBay call allowance is used up (resumes 08:00 UK time)")
             except Exception as e:
                 db.set_setting("last_deal_error", f"{datetime.now(timezone.utc).isoformat(timespec='seconds')} {e}"[:300])
             time.sleep(max(10, every - (time.time() - t0)))

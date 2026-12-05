@@ -162,6 +162,16 @@ def many(sql, rows):
         c.executemany(sql, rows)
 
 
+# eBay's call allowance runs midnight to midnight US Pacific time (it resets at 08:00 UK time).
+# ponytail: fixed -8 h; in US summer time eBay resets an hour earlier, so the count is an hour cautious then
+EBAY_DAY = "date('now', '-8 hours')"
+
+
+def browse_calls_today():
+    r = q(f"SELECT calls FROM api_log WHERE day={EBAY_DAY}")
+    return r[0]["calls"] if r else 0
+
+
 def setting(key, default=None):
     r = q("SELECT value FROM settings WHERE key=?", (key,))
     return json.loads(r[0]["value"]) if r else DEFAULTS.get(key, default)

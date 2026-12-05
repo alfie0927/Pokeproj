@@ -89,12 +89,15 @@ def _token(kind):
 
 
 def call(method, path, kind="user", host=None, **kw):
+    if kind == "app" and db.browse_calls_today() >= int(db.setting("browse_budget")):   # every caller stops here
+        raise EbayError("eBay's daily search allowance is used up (it resets at 08:00 UK time). "
+                        "Set a price yourself, or re-price after 08:00.")
     headers = {"Authorization": f"Bearer {_token(kind)}", "X-EBAY-C-MARKETPLACE-ID": MARKET,
                "Content-Language": "en-GB", "Accept-Language": "en-GB", **kw.pop("headers", {})}
     r = _http.request(method, (host or (PROD if kind != "user" else hosts()[0])) + path,
                       headers=headers, timeout=60, **kw)
     if kind == "app":   # Browse calls count against the 5,000/day free limit
-        db.run("INSERT INTO api_log VALUES (date('now'), 1) ON CONFLICT(day) DO UPDATE SET calls=calls+1")
+        db.run(f"INSERT INTO api_log VALUES ({db.EBAY_DAY}, 1) ON CONFLICT(day) DO UPDATE SET calls=calls+1")
     if r.status_code >= 400:
         raise EbayError(f"{method} {path} -> {r.status_code}: {r.text[:600]}")
     return r

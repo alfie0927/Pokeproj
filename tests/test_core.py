@@ -1103,6 +1103,28 @@ def test_thank_plan():
     assert listing.thank_plan([o("9", "x", 1)], set(), set(), datetime(2026, 12, 15, tzinfo=timezone.utc), 4) == []
 
 
+def test_pokemon_center_stamp():
+    from core import vision, prices, sheet
+    # real first read of a stamped Fennekin MEP 080 (Pokémon Center stamp low right of the attacks)
+    lines = [("BASIC", .09, .05, .02), ("Fennekin", .32, .06, .04), ("m70", .81, .06, .04),
+             ("Call for Family", .47, .60, .03), ("Steady", .40, .75, .03), ("Firebreathing", .62, .75, .03),
+             ("Pokemon Center", .85, .82, .02), ("weakness", .11, .88, .01), ("MEPU080六", .17, .96, .01)]
+    assert vision.parse_lines(lines)["stamp"] == "Pokemon Center"
+    assert vision.parse_lines([l for l in lines if "Center" not in l[0]])["stamp"] is None
+    # the old trainer card called 'Pokémon Center' isn't a stamp
+    assert vision.parse_lines([("TRAINER", .2, .05, .02), ("Pokémon Center", .4, .1, .05), ("85/102", .9, .95, .01),
+                               ("Pokémon Center", .5, .7, .02)])["stamp"] is None
+    t_pc, t_plain = "Fennekin MEP 080 Pokemon Center Stamp Promo NM", "Fennekin MEP 080 Mega Evolution Promo NM"
+    assert prices.title_ok(t_pc, ["Fennekin"], stamp=True) and not prices.title_ok(t_plain, ["Fennekin"], stamp=True)
+    assert prices.title_ok(t_plain, ["Fennekin"]) and not prices.title_ok(t_pc, ["Fennekin"])   # plain: no stamped
+    assert prices.junk_title(t_pc) and not prices.junk_title(t_plain)                          # stored data too
+    d = {"name": "Fennekin", "number": "080", "set_name": "MEP Black Star Promos", "language": "en", "graded": False,
+         "condition": "NM", "stamp": "Pokemon Center"}
+    assert "Fennekin 080 Pokemon Center Stamp" in listing.title_for(d)
+    assert sheet.card_label(d) == "Fennekin 080 Pokemon Center"
+    assert "Center" not in listing.title_for({**d, "stamp": None})
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

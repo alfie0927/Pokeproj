@@ -71,7 +71,7 @@ LANG_NAME = {"ja": "Japanese", "zh": "Chinese"}   # anything else is English
 
 def title_for(d):
     cond = f"{d['grader']} {d['grade']}" if d["graded"] else d["condition"] or "NM"
-    parts = [d["name"], d["number"], d["set_name"], d.get("rarity") or "",
+    parts = [d["name"], d["number"], d.get("stamp") and f"{d['stamp']} Stamp", d["set_name"], d.get("rarity") or "",
              LANG_NAME.get(d["language"], ""), cond, "Pokemon Card"]
     t = re.sub(r"\s+", " ", " ".join(p for p in parts if p)).strip()
     while len(t) > 80 and d.get("rarity") and d["rarity"] in t:  # drop rarity first, then truncate
@@ -136,11 +136,13 @@ def price_draft(d, strategy, pct):
     market, stats, basis = (None, None, None)
     first = d["name"].split(" ")[0]
     pool = ThreadPoolExecutor(1)   # the cheapest-listing lookup runs alongside the market lookup below
-    low = pool.submit(ebay.lowest_listing, f"{d['name']} {d['number'].split('/')[0]}" + prices.lang_word(lang),
-                      lambda t: prices.title_ok(t, [first], number=d["number"], lang=lang),
+    stamp = bool(d.get("stamp"))   # stamped copy: priced only off stamped listings, never the stored plain-card data
+    low = pool.submit(ebay.lowest_listing, f"{d['name']} {d['number'].split('/')[0]}" + prices.lang_word(lang)
+                      + (" pokemon center" if stamp else ""),
+                      lambda t: prices.title_ok(t, [first], number=d["number"], lang=lang, stamp=stamp),
                       d["grader"] if d["graded"] else None, d["grade"], d["condition"] or "NM")
     pool.shutdown(wait=False)
-    if card_key:
+    if card_key and not stamp:
         try:
             prices.refresh(card_key, prices.card_query(d["name"], d["number"], lang, d["variant"]))
         except prices.SoldCompsError as e:
@@ -152,11 +154,12 @@ def price_draft(d, strategy, pct):
             d.setdefault("errors", []).append(str(e))
         prices.follow(card_key, 3, "draft", d["name"], d["number"])
     grader = d["grader"] if d["graded"] else None
-    if card_key:   # eBay solds (weighted more) blended with today's listings, item price without postage
+    if card_key and not stamp:   # eBay solds (weighted more) blended with today's listings, item price without postage
         market, stats, basis = prices.blended_market(card_key, grader, d["grade"], d["condition"])
     if market is None:
         try:   # nothing stored (card not in the catalogue, or no data yet): live eBay search for 'name number'
-            market, stats, basis = prices.searched_market(d["name"], d["number"], lang, grader, d["grade"], d["condition"])
+            market, stats, basis = prices.searched_market(d["name"], d["number"], lang, grader, d["grade"], d["condition"],
+                                                          stamp)
         except (ebay.EbayError, ebay.requests.RequestException) as e:   # eBay down/timeout: fall back, don't crash
             d.setdefault("errors", []).append(str(e))
     d["price_check"] = (stats or {}).get("check") or ([] if market else ["no eBay data: set the price"])
@@ -194,7 +197,7 @@ def build_draft(front, back, strategy, pct, card=None):
          "image_ref": catalog.image(c) if c else None,
          "name": read.name_en, "number": catalog.printed_number(c) if c else read.number,
          "set_name": (c["set"]["name"] if c and lang == "en" else read.set_name_en) or read.set_code or "",
-         "rarity": string.capwords(c.get("rarity") or "") if c else None, "variant": read.variant,
+         "rarity": string.capwords(c.get("rarity") or "") if c else None, "variant": read.variant, "stamp": read.stamp,
          "graded": read.graded, "grader": read.grader, "grade": read.grade, "cert_number": read.cert_number,
          "condition": None if read.graded else (read.condition or "NM")}
     stats = price_draft(d, strategy, pct)

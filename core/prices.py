@@ -154,7 +154,8 @@ TITLE_JUNK = ("proxy", "custom", "orica", "fake", "replica", "lot", "bundle", "c
               "sticker", "stickers", "binder", "insert", "inserts", "display", "case", "metal", "poster", "a4",
               "keyring", "keychain", "key ring", "extended art", "extended artwork", "frame", "framed", "acrylic",
               "playmat", "sleeve", "sleeves", "magnet", "fan art", "fanart", "gold plated", "24k", "coin", "figure",
-              "plush", "art print", "canvas")
+              "plush", "art print", "canvas") + (STAMPED := ("pokemon center", "pokémon center", "pc stamp", "pc stamped"))
+# ponytail: a plain card never prices off stamped copies; the old 'Pokémon Center' trainer card gets no eBay data
 SEALED_JUNK = ("fake", "replica", "empty", "opened", "lot", "proxy", "custom", "sleeves", "sleeve", "deck box",
                "dice", "coin", "poster", "art card", "code card", "damage counters", "binder", "playmat", "wrapper",
                "display stand", "box only", "x2", "x3", "x4", "x5", "bundle of", "joblot", "job lot", "resealed",
@@ -213,9 +214,13 @@ def number_conflict(title, number):
     return bool(promos and mine_total) and mine_left not in promos
 
 
-def title_ok(title, required=(), excluded=TITLE_JUNK, number=None, lang=None):
-    """Does an active-listing title describe this exact card/product?"""
+def title_ok(title, required=(), excluded=TITLE_JUNK, number=None, lang=None, stamp=False):
+    """Does an active-listing title describe this exact card/product? stamp: only Pokémon Center stamped copies."""
     t = title.lower()
+    if stamp:
+        if not _has_any(t, STAMPED):
+            return False
+        excluded = tuple(w for w in excluded if w not in STAMPED)
     if _has_any(t, excluded) or not all(_required(t, w) for w in required):
         return False
     if number:
@@ -433,9 +438,7 @@ def follow(card_key, priority=1, reason="", name=None, number=None, now=None):
            (card_key, lang, card_id, name, number, priority, now, reason))
 
 
-def calls_today():
-    r = db.q("SELECT calls FROM api_log WHERE day=date('now')")
-    return r[0]["calls"] if r else 0
+calls_today = db.browse_calls_today
 
 
 def refresh_plan(now=None):
@@ -789,7 +792,7 @@ def solid(stats):
     return bool(stats) and (stats.get("kind") in ("sold", "override") or (stats.get("kind") == "asks" and stats["n"] >= 5))
 
 
-def searched_value(items, b, name_en, number, lang):
+def searched_value(items, b, name_en, number, lang, stamp=False):
     """Pure. Median total (price + postage) of the search results that are this exact card in bucket `b`
     (graded/played/other-language/junk/risky-seller listings dropped, then accessories under 40 % of the median
     and outliers). Returns (median, n) or (None, 0)."""
@@ -799,7 +802,7 @@ def searched_value(items, b, name_en, number, lang):
         if not (it.get("price") or {}).get("value") or not it.get("title"):
             continue
         t = round(float(it["price"]["value"]) + _ship(it), 2)
-        if ask_bucket(it) == b and title_ok(it["title"], [first], number=number, lang=lang) and not risky_seller(it, t):
+        if ask_bucket(it) == b and title_ok(it["title"], [first], number=number, lang=lang, stamp=stamp) and not risky_seller(it, t):
             totals.append(t)
     if not totals:
         return None, 0
@@ -978,7 +981,7 @@ def item_market(card_key, grader=None, grade=None, condition="NM"):
         f"{b}{tag} · estimate: {a['n']} listings' median {note} (no solds yet)"
 
 
-def searched_market(name_en, number, lang, grader=None, grade=None, condition="NM"):
+def searched_market(name_en, number, lang, grader=None, grade=None, condition="NM", stamp=False):
     """Estimated sold price (without postage) from one live eBay UK search for '<name> <number>' (e.g.
     'Charizard ex 183/165'): the median fixed-price listing in the same condition × SOLD_PER_ASK.
     Raw LP/MP/HP = × condition multiplier. (value, stats, basis), or (None, None, None) when nothing matches."""
@@ -986,9 +989,10 @@ def searched_market(name_en, number, lang, grader=None, grade=None, condition="N
         return None, None, None   # unread card: nothing sensible to search for
     if grader and not grade:
         return None, None, None   # graded but grade unknown: no bucket to price from
-    q = re.sub(r"\s*&\s*", " & ", f"{name_en.strip()} {number.strip()}") + lang_word(lang)
+    q = re.sub(r"\s*&\s*", " & ", f"{name_en.strip()} {number.strip()}") + lang_word(lang) \
+        + (" pokemon center" if stamp else "")
     b, mult, tag = _bucket_mult(grader, grade, condition)
-    value, n = searched_value(ebay.search_active(q), b, name_en, number, lang)
+    value, n = searched_value(ebay.search_active(q), b, name_en, number, lang, stamp)
     if value is None:
         return None, None, None
     r, note = sold_per_ask(value)
