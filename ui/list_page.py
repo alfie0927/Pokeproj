@@ -287,70 +287,89 @@ def draft_details(r, d):
         slug = re.sub(r"[^a-z0-9]+", "-", f"{d['name']} {d['number']}".lower()).strip("-")   # charizard-ex-183-165
         info.markdown(f"[Open on pokepulse](https://pokepulse.io/cards/{slug})" + (
             f" · [Cheapest same-condition listing]({d['lowest']['url']}) · {money(d['lowest']['total'])}" if d.get("lowest") else ""))
-        with info.form(f"f{did}"):
-            f1, f2, f3 = st.columns(3)
-            cands = d.get("candidates") or []
+        k = lambda f: f"dd{did}_{f}"            # every field saves itself as soon as you leave it
+        on = dict(on_change=details_changed, args=(did,))
+        f1, f2, f3 = info.columns(3)
+        cands = d.get("candidates") or []
+        if len(cands) > 1:
             opts = [None] + cands
-            card_id = f1.selectbox("Catalog card", opts, index=opts.index(d.get("card_id")) if d.get("card_id") in cands else 0,
-                                   format_func=lambda i: "— pick the card —" if i is None else card_label(d["language"], i)) \
-                if len(cands) > 1 else d.get("card_id")
-            graded = f1.checkbox("Graded slab", d["graded"])
-            stamp = f1.checkbox("Pokémon Center stamp", bool(d.get("stamp")),
-                                help="Stamped copy: priced only against other stamped listings, and the title says so")
-            sealed = f1.checkbox("Sealed promo (in its wrapper)", bool(d.get("sealed")),
-                                 help="Still in its plastic: priced only against other sealed listings, the title "
-                                      "says Sealed, and the condition stays NM")
-            grader = f2.selectbox("Grader", list(ebay.GRADER_IDS), index=list(ebay.GRADER_IDS).index(d["grader"]) if d["grader"] in ebay.GRADER_IDS else 0)
-            grade = f2.selectbox("Grade", list(ebay.GRADE_IDS), index=list(ebay.GRADE_IDS).index(str(d["grade"])) if str(d["grade"]) in ebay.GRADE_IDS else 0)
-            cert = f3.text_input("Cert number", d.get("cert_number") or "")
-            cond = f3.selectbox("Raw condition", CONDITIONS, index=CONDITIONS.index(d["condition"] or "NM"))
-            p1, p2 = st.columns(2)
-            own = p1.number_input("Market £ (your own figure, e.g. from pokepulse; 0 = eBay solds)",
-                                  0.0, 100000.0, float(d.get("own_market") or 0.0), 0.5)
-            price = p2.number_input(f"Price £ (item; buyer also pays £{ebay.postage_for(d.get('price'))[1]:.2f} postage)",
-                                    0.0, 100000.0, float(d.get("price") or 0.0), 0.5)
-            title = st.text_input("Title", d["title"], max_chars=80)
-            desc = st.text_area("Description (HTML)", d["description"], height=130)
-            s1, s2, s3 = st.columns(3)
-            accept = s1.form_submit_button("Save & accept", type="primary")
-            reprice = s2.form_submit_button("Save & re-price")
-            skip = s3.form_submit_button("Discard")
-        if skip:
+            f1.selectbox("Catalog card", opts, index=opts.index(d.get("card_id")) if d.get("card_id") in cands else 0,
+                         format_func=lambda i: "— pick the card —" if i is None else card_label(d["language"], i),
+                         key=k("card"), **on)
+        f1.checkbox("Graded slab", d["graded"], key=k("graded"), **on)
+        f1.checkbox("Pokémon Center stamp", bool(d.get("stamp")), key=k("stamp"), **on,
+                    help="Stamped copy: priced only against other stamped listings, and the title says so")
+        f1.checkbox("Sealed promo (in its wrapper)", bool(d.get("sealed")), key=k("sealed"), **on,
+                    help="Still in its plastic: priced only against other sealed listings, the title says Sealed, "
+                         "and the condition stays NM")
+        f2.selectbox("Grader", list(ebay.GRADER_IDS), key=k("grader"), **on,
+                     index=list(ebay.GRADER_IDS).index(d["grader"]) if d["grader"] in ebay.GRADER_IDS else 0)
+        f2.selectbox("Grade", list(ebay.GRADE_IDS), key=k("grade"), **on,
+                     index=list(ebay.GRADE_IDS).index(str(d["grade"])) if str(d["grade"]) in ebay.GRADE_IDS else 0)
+        f3.text_input("Cert number", d.get("cert_number") or "", key=k("cert"), **on)
+        f3.selectbox("Raw condition", CONDITIONS, index=CONDITIONS.index(d["condition"] or "NM"), key=k("cond"), **on)
+        p1, p2 = info.columns(2)
+        p1.number_input("Market £ (your own figure, e.g. from pokepulse; 0 = eBay solds)",
+                        0.0, 100000.0, float(d.get("own_market") or 0.0), 0.5, key=k("own"), **on)
+        p2.number_input(f"Price £ (item; buyer also pays £{ebay.postage_for(d.get('price'))[1]:.2f} postage)",
+                        0.0, 100000.0, float(d.get("price") or 0.0), 0.5, key=k("price"), **on)
+        info.text_input("Title", d["title"], max_chars=80, key=k("title"), **on)
+        info.text_area("Description (HTML)", d["description"], height=130, key=k("desc"), **on)
+        s1, s2, s3 = info.columns(3)
+        s1.button("Accepted ✓" if r["status"] == "accepted" else "Accept", type="primary", key=k("accept"),
+                  disabled=r["status"] == "accepted", on_click=details_changed, args=(did, False, "accepted"))
+        s2.button("Re-price now", key=k("reprice"), on_click=details_changed, args=(did, True),
+                  help="Look the market up again and set the price from it")
+        if s3.button("Discard", key=k("skip")):
             db.run("UPDATE drafts SET status='skipped' WHERE id=?", (did,))
             st.rerun()
-        if accept or reprice:
-            changed_card = card_id and card_id != d.get("card_id")
-            changed_cond = listing.cond_key(graded, grader, grade, cond) != \
-                listing.cond_key(d["graded"], d["grader"], d["grade"], d["condition"])
-            old_price = d.get("price")
-            changed_own = abs(own - float(d.get("own_market") or 0)) > 0.004
-            changed_stamp = stamp != bool(d.get("stamp")) or sealed != bool(d.get("sealed"))
-            if sealed and not graded:
-                cond = "NM"
-                changed_cond = d["condition"] != "NM"
-            old_title, old_desc = d["title"], d["description"]
-            auto_title = title == old_title == listing.title_for(d)   # untouched: follows condition, stamp, card
-            d["stamp"] = "Pokemon Center" if stamp else None   # stamped / sealed / plain copies are priced apart
-            d["sealed"] = sealed
-            if not graded and changed_cond:
-                listing.set_condition(d, cond)                 # the description's condition follows too
-            d["own_market"] = own or None
-            d.update(graded=graded, grader=grader if graded else None, grade=grade if graded else None,
-                     cert_number=cert if graded else None, condition=None if graded else cond, price=price,
-                     title=title if title != old_title else d["title"],
-                     description=desc if desc != old_desc else d["description"])
-            if changed_card:
-                cc = catalog.card(d["language"], card_id)
-                d.update(card_id=card_id, card_key=f"{d['language']}:{card_id}", image_ref=catalog.image(cc),
-                         number=catalog.printed_number(cc), rarity=string.capwords(cc.get("rarity") or ""),
-                         set_name=cc["set"]["name"] if d["language"] == "en" else d["set_name"])
-            if auto_title:
-                d["title"] = listing.title_for(d)
-            if listing.needs_reprice(old_price, price, changed_card, changed_cond or changed_own or changed_stamp, reprice):
-                listing.price_draft(d, d.get("strategy") or db.setting("strategy"), db.setting("pct_below"))
-            d["aspects"] = listing.aspects_for(d)
-            listing.save(did, d, "accepted" if accept else "draft")
-            st.rerun()
+
+
+def details_changed(did, reprice=False, status=None):
+    """A field in a draft's details was left (or Accept / Re-price pressed): save the whole box at once. A price you
+    type is the price that's posted; a condition, stamp, sealed or card change re-prices unless you typed one."""
+    row = db.q("SELECT * FROM drafts WHERE id=?", (did,))[0]
+    d = json.loads(row["data_json"])
+    ss = st.session_state
+    v = lambda f, default: ss.get(f"dd{did}_{f}", default)
+    card_id = v("card", d.get("card_id"))
+    graded, stamp, sealed = v("graded", d["graded"]), v("stamp", bool(d.get("stamp"))), v("sealed", bool(d.get("sealed")))
+    grader, grade, cert = v("grader", d["grader"]), v("grade", d["grade"]), v("cert", d.get("cert_number") or "")
+    cond, own = v("cond", d["condition"] or "NM"), v("own", float(d.get("own_market") or 0.0))
+    price, title, desc = v("price", float(d.get("price") or 0.0)), v("title", d["title"]), v("desc", d["description"])
+    changed_card = card_id and card_id != d.get("card_id")
+    changed_cond = listing.cond_key(graded, grader, grade, cond) !=         listing.cond_key(d["graded"], d["grader"], d["grade"], d["condition"])
+    old_price = d.get("price")
+    changed_own = abs(own - float(d.get("own_market") or 0)) > 0.004
+    changed_stamp = stamp != bool(d.get("stamp")) or sealed != bool(d.get("sealed"))
+    if sealed and not graded:
+        cond = "NM"
+        changed_cond = d["condition"] != "NM"
+    old_title, old_desc = d["title"], d["description"]
+    auto_title = title == old_title == listing.title_for(d)   # untouched: follows condition, stamp, card
+    d["stamp"] = "Pokemon Center" if stamp else None   # stamped / sealed / plain copies are priced apart
+    d["sealed"] = sealed
+    if not graded and changed_cond:
+        listing.set_condition(d, cond)                 # the description's condition follows too
+    d["own_market"] = own or None
+    d.update(graded=graded, grader=grader if graded else None, grade=grade if graded else None,
+             cert_number=cert if graded else None, condition=None if graded else cond, price=price,
+             title=title if title != old_title else d["title"],
+             description=desc if desc != old_desc else d["description"])
+    if changed_card:
+        cc = catalog.card(d["language"], card_id)
+        d.update(card_id=card_id, card_key=f"{d['language']}:{card_id}", image_ref=catalog.image(cc),
+                 number=catalog.printed_number(cc), rarity=string.capwords(cc.get("rarity") or ""),
+                 set_name=cc["set"]["name"] if d["language"] == "en" else d["set_name"])
+    if auto_title:
+        d["title"] = listing.title_for(d)
+    if listing.needs_reprice(old_price, price, changed_card, changed_cond or changed_own or changed_stamp, reprice):
+        listing.price_draft(d, d.get("strategy") or db.setting("strategy"), db.setting("pct_below"))
+    d["aspects"] = listing.aspects_for(d)
+    listing.save(did, d, status or row["status"])
+    for key in [x for x in ss if str(x).startswith(f"dd{did}_")]:
+        del ss[key]                                      # the fields show the saved draft again (new title, price)
+    ss.grid_v = ss.get("grid_v", 0) + 1                  # and so does the table above
 
 
 # ---------------------------------------------------------------- 3. post
