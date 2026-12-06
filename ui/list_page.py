@@ -204,7 +204,7 @@ def review():
         for r, d in zip(rows, data)])
     graded_opts = sorted({v for v in df["Condition"] if v not in CONDITIONS})
     edited = st.data_editor(
-        df, hide_index=True, key=f"grid_{status}_{text}", width="stretch", row_height=64,
+        df, hide_index=True, key=f"grid_{status}_{text}_{st.session_state.get('grid_v', 0)}", width="stretch", row_height=64,
         disabled=["Photo", "#", "Market £", "Cheapest £", "Buyer pays £", "Status", "Checks"],
         column_config={
             "Photo": st.column_config.ImageColumn(width="small"),
@@ -225,20 +225,22 @@ def review():
             "Checks": st.column_config.NumberColumn(width="small", help="Things to double-check, see Details")})
     changed = [(r, d, e) for r, d, (_, e), (_, o) in zip(rows, data, edited.iterrows(), df.iterrows())
                if any(e[k] != o[k] for k in ("Title", "Condition", "Price £", "Sheet", "Accept"))]
-    b1, b2, b3 = st.columns([1.3, 1.3, 3])
-    if b1.button(f"Save {len(changed)} change(s)", type="primary", disabled=not changed):
+    if changed:   # an edit is kept as soon as you leave the cell: the price you type is the price that's posted
         save_grid(changed)
+        st.session_state.grid_v = st.session_state.get("grid_v", 0) + 1   # fresh table, read back from the drafts
         st.rerun()
+    b2, b3 = st.columns([1.3, 4.3])
     pending = [r["id"] for r, d in zip(rows, data) if r["status"] == "draft" and (d.get("price") or 0) > 0]
     if b2.button(f"Accept all {len(pending)}", disabled=not pending):
         for did in pending:
             db.run("UPDATE drafts SET status='accepted' WHERE id=?", (did,))
         st.rerun()
-    b3.caption("Edit condition, price or title right in the table, tick Accept, then Save. A price you type is "
-               "exactly what goes on eBay; changing only the condition re-prices automatically.")
+    b3.caption("Edit condition, price or title right in the table and tick Accept: each change is kept as soon as "
+               "you click off it. A price you type is exactly what goes on eBay; changing only the condition "
+               "re-prices automatically.")
     for r, d in zip(rows, data):
         draft_details(r, d)
-    post_bar(changed)
+    post_bar()
 
 
 def save_grid(changed):
@@ -341,7 +343,7 @@ def draft_details(r, d):
 
 
 # ---------------------------------------------------------------- 3. post
-def post_bar(changed=()):
+def post_bar():
     accepted = ready_to_post()
     n_all = len(accepted) + len(priced_drafts())
     section("3 · Post to eBay")
@@ -349,12 +351,10 @@ def post_bar(changed=()):
     blocked = lim is not None and lim.get("items_left") == 0
     c1, c3, c2 = st.columns([1.3, 1.8, 3])
     go = c1.button(f"Post {len(accepted)} accepted", type="primary", disabled=not accepted or blocked)
-    go_all = c3.button(f"Save, accept all & post {n_all}", disabled=not (n_all or changed) or blocked,
-                       help="Saves your table edits, accepts every draft that has a price, then posts them all. "
+    go_all = c3.button(f"Accept all & post {n_all}", disabled=not n_all or blocked,
+                       help="Accepts every draft that has a price, then posts them all. "
                             "Drafts priced £0 are left as drafts.")
     if go_all:
-        if changed:
-            save_grid(changed)
         for did in priced_drafts():
             db.run("UPDATE drafts SET status='accepted' WHERE id=?", (did,))
         accepted, go = ready_to_post(), True

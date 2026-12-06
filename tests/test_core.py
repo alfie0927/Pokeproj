@@ -1111,6 +1111,10 @@ def test_pokemon_center_stamp():
              ("Pokemon Center", .85, .82, .02), ("weakness", .11, .88, .01), ("MEPU080六", .17, .96, .01)]
     assert vision.parse_lines(lines)["stamp"] == "Pokemon Center"
     assert vision.parse_lines([l for l in lines if "Center" not in l[0]])["stamp"] is None
+    # another photo of it read only 'Center' (draft #243)
+    assert vision.parse_lines([l if "Center" not in l[0] else ("Center", .93, .82, .02) for l in lines])["stamp"]
+    assert vision.parse_lines(lines + [("move it to the center of", .5, .7, .02)])["stamp"]   # attack text: not it
+    assert not vision.parse_lines([l for l in lines if "Center" not in l[0]] + [("the center of", .5, .7, .02)])["stamp"]
     # the old trainer card called 'Pokémon Center' isn't a stamp
     assert vision.parse_lines([("TRAINER", .2, .05, .02), ("Pokémon Center", .4, .1, .05), ("85/102", .9, .95, .01),
                                ("Pokémon Center", .5, .7, .02)])["stamp"] is None

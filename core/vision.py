@@ -61,7 +61,7 @@ class CardRead(BaseModel):
     stamp: Optional[str] = None   # 'Pokemon Center': a stamped copy, priced apart from the plain card
 
 
-PC_STAMP = re.compile(r"pok\S{0,2}mon\s*cent(?:er|re)", re.I)
+PC_STAMP = re.compile(r"(?:pok\S{0,2}mon\s*)?cent(?:er|re)", re.I)   # the stamp is its own line; 'Pokémon' is often lost
 GENERIC_NAME = re.compile(r"(image|photo|img|file)?\s*(\(\d+\))?|[0-9a-f-]{8,}", re.I)
 
 
@@ -562,7 +562,7 @@ def parse_lines(lines):
             "grade": grade, "cert": cert, "language": lang, "year": max(years) if years else None,
             # 'Pokémon Center' stamp: printed low on the art/attack area; the old trainer card with that name has it
             # on top, which the name check covers
-            "stamp": "Pokemon Center" if any(cy > 0.4 and PC_STAMP.search(t) for t, _, cy, _ in lines)
+            "stamp": "Pokemon Center" if any(cy > 0.4 and PC_STAMP.fullmatch(t.strip(" .")) for t, _, cy, _ in lines)
             and not PC_STAMP.search(name) else None}
 
 

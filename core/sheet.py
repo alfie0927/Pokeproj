@@ -127,8 +127,8 @@ def _retry(fn, wait=120):
 
 
 def sync():
-    """Write items() into the workbook. If you have it open in Excel, the changes go into the open window (save it
-    there); otherwise Excel opens it hidden, writes, saves and closes. A dated backup is kept before the first
+    """Write items() into the workbook and save it. If you have it open in Excel, the changes go into the open window
+    and it's saved there (with any edits of yours); otherwise Excel opens it hidden, writes, saves and closes. A dated backup is kept before the first
     write each day (data/sheet_backups). Returns a one-line summary."""
     import pythoncom
     import win32com.client
@@ -161,7 +161,7 @@ def sync():
                     _retry(lambda: setattr(ws.Cells(row, col), "Value", v))
                 for row, v in sells:
                     _sell(xl, wb, ws, row, v)
-                if opened:
+                if opened or writes or sells:   # open in Excel too: saved, your own unsaved edits with it
                     _retry(wb.Save)
             finally:
                 if opened:
@@ -174,8 +174,7 @@ def sync():
     missing = [it["name"] for it in its if it["sold"] is not None and it["sku"] not in found]
     msg = (f"Spreadsheet: {n_rows} row(s) updated, {len(sells)} sale(s) entered"
            + (f"; {len(missing)} sold card(s) have no unsold row with that name in the sheet: "
-              + ", ".join(missing[:8]) + ("…" if len(missing) > 8 else "") if missing else "")
-           + ("" if opened or not (writes or sells) else " (written into your open workbook: save it in Excel)"))
+              + ", ".join(missing[:8]) + ("…" if len(missing) > 8 else "") if missing else ""))
     db.set_setting("sheet_last", {"at": datetime.datetime.now().isoformat(timespec="seconds"), "msg": msg})
     return msg
 
