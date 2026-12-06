@@ -28,9 +28,6 @@ def page():
                                                help="Match the price in your tracked postage policy."),
             "ebay_username": c1.text_input("Your eBay username", db.setting("ebay_username"),
                                            help="Your own listings are excluded from 'cheapest listing'."),
-            "mult_LP": c2.number_input("LP × raw NM value", 0.0, 1.0, float(db.setting("mult_LP"))),
-            "mult_MP": c2.number_input("MP ×", 0.0, 1.0, float(db.setting("mult_MP"))),
-            "mult_HP": c2.number_input("HP ×", 0.0, 1.0, float(db.setting("mult_HP"))),
             "stale_hours": c3.number_input("Refresh asking prices after (hours)", 1, 720, int(db.setting("stale_hours"))),
             "eur_gbp": c3.number_input("EUR→GBP rate (Cardmarket EU reference only)", 0.5, 1.5, float(db.setting("eur_gbp"))),
             "usd_gbp": c3.number_input("USD→GBP rate (One Piece card values from TCGplayer)", 0.5, 1.5, float(db.setting("usd_gbp"))),
@@ -226,10 +223,14 @@ def page():
         st.caption("Sales confirmed in the last 7 days: "
                    + (", ".join(f"**{r['n']}** {r['source']}" for r in week) or "none yet: they appear as followed "
                       "listings end (the daily refresh checks them)"))
-        lp, n = prices.played_ratio_from([(r["card_key"], r["bucket"], r["t"]) for r in db.q(
-            "SELECT card_key, bucket, price+shipping t FROM sales WHERE bucket IN ('Raw', 'Raw played')")])
-        st.caption(f"Played (LP) multiplier: **{lp}** learned from {n} cards" if lp else
-                   f"Played (LP) multiplier: Settings value until 10 cards have 3+ raw and 3+ played sales ({n} so far)")
+        cm = db.setting("cond_mults")
+        rows = {lo: r for lo, r in cm["bands"]} if cm else prices.COND_DEFAULT
+        bands = list(rows)
+        st.caption("Played copies, share of the NM price (learned daily from UK listings"
+                   + (f", {cm['cards']} cards, {cm['at']}" if cm else "") + "): "
+                   + " · ".join(f"NM £{lo}" + (f"–{bands[i + 1]}" if i + 1 < len(bands) else "+")
+                                + f": LP {r['LP']:.0%}, MP {r['MP']:.0%}, HP {r['HP']:.0%}"
+                                for i, (lo, r) in enumerate(rows.items())))
     with c2.container(border=True):
         st.markdown("**Real sold prices (Marketplace Insights)**")
         st.caption("eBay's sold-items API gives true UK sold prices (90 days) but is restricted: apply for access "

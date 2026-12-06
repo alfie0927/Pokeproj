@@ -36,7 +36,7 @@ def card_label(d):
     """Pure. How the workbook names a card: 'Charizard ex 183/165', graded 'Rayquaza VMAX TG20/TG30 ACE 9'."""
     if not (d.get("name") and d.get("number")):   # card not identified: the listing title says what it is
         return (d.get("title") or d.get("name") or "")[:60]
-    s = f"{d['name']} {d['number']}".strip() + (f" {d['stamp']}" if d.get("stamp") else "")
+    s = f"{d['name']} {d['number']}".strip() + (f" {d['stamp']}" if d.get("stamp") else "") + (" Sealed" if d.get("sealed") else "")
     if d.get("graded") and d.get("grader"):
         s += f" {d['grader'].upper()} {d.get('grade') or ''}".rstrip()
     return s

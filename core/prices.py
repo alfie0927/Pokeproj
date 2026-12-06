@@ -214,8 +214,23 @@ def number_conflict(title, number):
     return bool(promos and mine_total) and mine_left not in promos
 
 
-def title_ok(title, required=(), excluded=TITLE_JUNK, number=None, lang=None, stamp=False):
-    """Does an active-listing title describe this exact card/product? stamp: only Pokémon Center stamped copies."""
+SEALED = re.compile(r"\bsealed\b", re.I)
+# 'pulled from sealed packs', 'opened from a sealed box': a loose card that came out of sealed product
+LOOSE = re.compile(r"(?:from|out of|ripped|pulled|opened)\s(?:\w+\s){0,2}sealed|sealed\s(?:packs?|boosters?|box|product)",
+                   re.I)
+
+
+def sealed_card(title):
+    """Pure. The listing is a card still in its sealed wrapper (a sealed promo), not one pulled from sealed packs."""
+    return bool(SEALED.search(title or "")) and not LOOSE.search(title or "")
+
+
+def title_ok(title, required=(), excluded=TITLE_JUNK, number=None, lang=None, stamp=False, sealed=None):
+    """Does an active-listing title describe this exact card/product? stamp: only Pokémon Center stamped copies.
+    sealed=True: only cards still in their wrapper; False: those left out (they sell for more); None: no rule
+    (sealed products)."""
+    if sealed is not None and sealed_card(title) != sealed:   # None: sealed products (boxes, ETBs)
+        return False
     t = title.lower()
     if stamp:
         if not _has_any(t, STAMPED):
@@ -247,7 +262,7 @@ def junk_title(title, lang="en", number=None):
     """Accessory/fake listing, a multi-card lot ('x10 Pikachu'), (for English cards) another language's copy, or
     (when the card's number is given) a title naming another card's number: never a price point."""
     t = (title or "").lower()
-    return _has_any(t, TITLE_JUNK) or bool(LOT.search(t)) or (lang == "en" and _has_any(t, OTHER_LANG)) \
+    return _has_any(t, TITLE_JUNK) or sealed_card(t) or bool(LOT.search(t)) or (lang == "en" and _has_any(t, OTHER_LANG)) \
         or bool(number and number_conflict(t, number))
 
 
@@ -348,7 +363,7 @@ def refresh_asks(card_key, query, check, fixed_bucket=None, condition_ids=None, 
 def _card_search(name_en, number, lang):
     q = f"{name_en} {number.split('/')[0]}" + lang_word(lang)
     first = name_en.split(" ")[0]
-    return q, (lambda t: title_ok(t, [first], number=number, lang=lang))
+    return q, (lambda t: title_ok(t, [first], number=number, lang=lang, sealed=False))
 
 
 def refresh_card_asks(card_key, name_en, number, lang, force=False, stale_hours=None, auctions=True):
@@ -622,7 +637,7 @@ MULTI = re.compile(r"\b\d+\s*[x×]\b|\b[x×]\s*\d+\b|\b(?:[2-9]|1\d)\s*-\s*pack\
 def sealed_title_ok(title, inc, exc, lang=None):
     """Pure. A sealed product listing: required words present, no junk/excluded words, not a multiple; English
     products also reject other-language copies ('Indonesian Team Up Booster Box')."""
-    return title_ok(title, inc, SEALED_JUNK + tuple(exc), lang="en" if lang == "en" else None) and not MULTI.search(title)
+    return title_ok(title, inc, SEALED_JUNK + tuple(exc), lang="en" if lang == "en" else None, sealed=None) and not MULTI.search(title)
 
 
 def refresh_sealed_asks(card_key, ebay_query, force=False, exclude=(), ref=None):
@@ -763,28 +778,159 @@ def tracking_stats():
 
 # ---------- Market value: eBay data only ----------
 
-def played_ratio_from(rows, min_cards=10):
-    """Pure. rows: [(card_key, bucket, total)] sales. Median over cards of median(Raw played)/median(Raw), using
-    cards with >=3 sales of each. Returns (ratio, cards) or (None, cards) below min_cards."""
-    by = {}
-    for k, b, t in rows:
-        by.setdefault(k, {}).setdefault(b, []).append(t)
-    ratios = [statistics.median(v["Raw played"]) / statistics.median(v["Raw"]) for v in by.values()
-              if len(v.get("Raw", [])) >= 3 and len(v.get("Raw played", [])) >= 3 and statistics.median(v["Raw"]) > 0]
-    return (round(statistics.median(ratios), 2), len(ratios)) if len(ratios) >= min_cards else (None, len(ratios))
+COND_TITLE = {"LP": re.compile(r"\blp\b|lightly played|light(?:ly)? play|\bexcellent\b", re.I),
+              "MP": re.compile(r"\bmp\b|moderately played|moderate(?:ly)? play", re.I),
+              "HP": re.compile(r"heavily played|heavy play|\bdamaged?\b|\bdmg\b|\bpoor\b|(?<!\d)(?<!\d )\bhp\b(?!\s?\d)", re.I)}
+VALUE_BANDS = (0, 10, 30, 100)   # NM value bands (£): played copies lose more of their value on dearer cards
+# measured 2026-12-06 from 14 days of UK listings, 168 cards (LP / MP / HP+damaged vs the same card's NM copies);
+# refresh_condition_mults() re-learns them daily
+# ponytail: listings carry price + postage only, so on cards under £10 the ratios run a little high (postage is the
+# same whatever the condition); learn from item prices if eBay's sold data (Marketplace Insights) gets approved
+COND_DEFAULT = {0: {"LP": 0.86, "MP": 0.69, "HP": 0.69}, 10: {"LP": 0.77, "MP": 0.64, "HP": 0.45},
+                30: {"LP": 0.78, "MP": 0.51, "HP": 0.36}, 100: {"LP": 0.68, "MP": 0.51, "HP": 0.36}}
 
 
-def condition_mult(condition):
-    """(multiplier of the NM value, note). LP is learned from tracked sales once 10+ cards have both raw and played
-    sales; MP/HP follow it (× 0.75 / × 0.5 of LP). Until then the Settings values."""
+def title_condition(title):
+    """Pure. 'NM' when a listing title names no condition, else 'LP' / 'MP' / 'HP' (damaged counts as HP); None
+    when it names several or just 'played'."""
+    hits = [c for c, p in COND_TITLE.items() if p.search(title or "")]
+    if not hits:
+        return None if re.search(r"\bplayed\b", title or "", re.I) else "NM"
+    return hits[0] if len(hits) == 1 else None
+
+
+def condition_mults_from(rows, min_cards=10):
+    """Pure. rows: [(card_key, title, total)] listings. Per card, condition_points() (the same like-for-like
+    comparison a single card's curve uses, mixed-printing cards left out); the median share per NM-value band.
+    A band with under min_cards cards for a condition takes the band below's figure (the default for the first);
+    then MP <= LP <= 1 and HP <= MP. Returns ({band: {LP, MP, HP}}, cards used)."""
+    med = statistics.median
+    per = {}
+    for k, t, v in rows:
+        per.setdefault(k, []).append((t, v))
+    cards = {}
+    for k, rs in per.items():
+        pts, nm = condition_points(rs, min_played=1, with_nm=True)
+        if pts:
+            cards[k] = (pts, nm)
+    out, used = {}, set()
+    for i, lo in enumerate(VALUE_BANDS):
+        hi = VALUE_BANDS[i + 1] if i + 1 < len(VALUE_BANDS) else float("inf")
+        row = {}
+        for c in ("LP", "MP", "HP"):
+            r = [(k, pts[RANK[c]][0]) for k, (pts, nm) in cards.items() if RANK[c] in pts and lo <= nm < hi]
+            if len(r) >= min_cards:
+                row[c] = round(med(x for _, x in r), 2)
+                used |= {k for k, _ in r}
+            else:
+                row[c] = out[VALUE_BANDS[i - 1]][c] if i else COND_DEFAULT[lo][c]
+        row["LP"] = min(row["LP"], 1.0)
+        row["MP"] = min(row["MP"], row["LP"])
+        row["HP"] = min(row["HP"], row["MP"])
+        out[lo] = row
+    return out, len(used)
+
+
+def refresh_condition_mults(days=14):
+    """Re-learn the LP / MP / HP multipliers from the last `days` of stored UK listings (daily job)."""
+    table, n = condition_mults_from([(r["card_key"], r["title"], r["total"]) for r in db.q(
+        "SELECT card_key, title, total FROM asks WHERE bucket LIKE 'Raw%' AND seen_on >= date('now', ?)",
+        (f"-{days} day",))])
+    db.set_setting("cond_mults", {"bands": [[lo, row] for lo, row in table.items()], "cards": n,
+                                  "at": datetime.now(timezone.utc).date().isoformat()})
+    return table, n
+
+
+def condition_mult(condition, nm_value=None):
+    """(multiplier of the NM value, note) for a raw LP / MP / HP copy, by what an NM copy is worth."""
     if condition in (None, "NM"):
         return 1.0, ""
-    lp, n = played_ratio_from([(r["card_key"], r["bucket"], r["t"]) for r in db.q(
-        "SELECT card_key, bucket, price+shipping t FROM sales WHERE bucket IN ('Raw', 'Raw played')")])
-    # ponytail: one aggregate query per call; cache it if sales grows past ~100k rows
-    if lp:
-        return round({"LP": lp, "MP": lp * 0.75, "HP": lp * 0.5}[condition], 2), f" learned from {n} cards"
-    return float(db.setting(f"mult_{condition}")), ""
+    s = db.setting("cond_mults")
+    table = {lo: row for lo, row in s["bands"]} if s else COND_DEFAULT
+    lo = max(b for b in VALUE_BANDS if b <= max(nm_value or 10, 0))
+    return table[lo][condition], f" {condition}" + (f", learned from {s['cards']} cards" if s else "")
+
+
+RANK = {"NM": 0, "LP": 1, "MP": 2, "HP": 3}
+NM_WORDS = re.compile(r"\bnm\b|near[\s-]?mint|\bmint\b", re.I)
+
+
+def condition_points(rows, min_nm=3, min_played=2, with_nm=False):
+    """Pure. rows: [(title, total)] for one card, raw copies only. Each condition's median as a share of the NM
+    median (same kind of figure, so postage cancels out): {rank: (ratio, n)}, NM = (1.0, n). {} without NM data."""
+    by, said_nm = {}, []
+    for t, v in rows:
+        c = title_condition(t)
+        if c and v and v > 0:
+            by.setdefault(c, []).append(v)
+            if c == "NM" and NM_WORDS.search(t):
+                said_nm.append(v)
+    if len(said_nm) >= min_nm:   # sellers who state a condition, compared with each other: titles that say nothing
+        by["NM"] = said_nm       # mix in cheaper printings (Base Set 2 under a Base Set number)
+    none = ({}, None) if with_nm else {}
+    if len(by.get("NM", [])) < min_nm:
+        return none
+    nm = statistics.median(by["NM"])
+    pts = {RANK[c]: (statistics.median(v) / nm, len(v)) for c, v in by.items() if c == "NM" or len(v) >= min_played}
+    # a played copy dearer than NM, or a worse condition dearer than a better one: this data mixes different
+    # printings, so no curve (the set share of NM is used instead)
+    ks = sorted(pts)
+    if any(pts[k][0] > 1.02 for k in ks[1:]) or any(pts[b][0] > pts[a][0] * 1.1 for a, b in zip(ks, ks[1:])):
+        return none
+    return (pts, nm) if with_nm else pts
+
+
+def curve_ratio(points, condition, direct=3):
+    """Pure. This card's own price-vs-condition curve -> (share of NM, how) for `condition`, or None (then the set
+    percentage is used). 3+ copies in that very condition: their median. Else copies better AND worse than it: a
+    line (2 points) or a quadratic (3+, weighted by copies) through them, read at its condition and kept between
+    its nearest better and worse neighbours: midway between LP and HP for MP, nearer the better copy when it is
+    closer (LP between NM and HP sits a third of the way down)."""
+    import numpy as np
+    r = RANK[condition]
+    if r in points and points[r][1] >= direct:
+        return round(min(points[r][0], 1.0), 3), f"{points[r][1]} {condition} copies of this card"
+    better = [k for k in points if k < r]
+    worse = [k for k in points if k > r]
+    if not (better and worse):
+        return None
+    ks = sorted(points)
+    x = np.array(ks, float)
+    y = np.array([points[k][0] for k in ks])
+    w = np.sqrt([points[k][1] for k in ks])
+    fit = np.polyval(np.polyfit(x, y, 2 if len(ks) >= 3 else 1, w=w), r)
+    hi, lo = points[max(better)][0], points[min(worse)][0]
+    ratio = float(min(max(fit, min(hi, lo)), max(hi, lo), 1.0))
+    names = {v: k for k, v in RANK.items()}
+    return round(ratio, 3), "this card's " + "/".join(f"{names[k]}×{points[k][1]}" for k in ks) + " copies"
+
+
+def card_condition_points(card_key):
+    """condition_points() from this card's stored raw sales (90 days) and listings (14 days), junk titles out."""
+    lang, num = card_key.split(":", 1)[0], card_number(card_key)
+    rows = [(r["title"], r["t"]) for r in db.q(
+        "SELECT title, price+shipping t FROM sales WHERE card_key=? AND bucket LIKE 'Raw%' AND sold_at >= date('now', '-90 day')",
+        (card_key,))]
+    rows += [(r["title"], r["total"]) for r in db.q(
+        "SELECT title, total FROM asks WHERE card_key=? AND bucket LIKE 'Raw%' AND seen_on >= date('now', '-14 day') "
+        "GROUP BY item_id", (card_key,))]
+    return condition_points([(t, v) for t, v in rows if not junk_title(t, lang, num)])
+
+
+def _pts(card_key, condition, graded):
+    return card_condition_points(card_key) if condition not in (None, "NM") and not graded else None
+
+
+def _cond(nm_value, condition, graded=False, points=None):
+    """NM value -> (value of this condition's copy, basis tag): this card's own condition curve when it has the
+    copies for one (points: condition_points()), else the set share of NM for its value band."""
+    if graded or nm_value is None or condition in (None, "NM"):
+        return nm_value, ""
+    got = curve_ratio(points or {}, condition)
+    m, note = condition_mult(condition, nm_value)
+    if got and got[0] >= 0.6 * m:   # far under the usual share: mixed printings again, not this condition's price
+        return round(nm_value * got[0], 2), f" × {got[0]:.2f} {condition} from {got[1]}"
+    return round(nm_value * m, 2), (f" × {m}{note}" if m != 1 else "")
 
 
 def solid(stats):
@@ -792,7 +938,7 @@ def solid(stats):
     return bool(stats) and (stats.get("kind") in ("sold", "override") or (stats.get("kind") == "asks" and stats["n"] >= 5))
 
 
-def searched_value(items, b, name_en, number, lang, stamp=False):
+def searched_value(items, b, name_en, number, lang, stamp=False, sealed=False):
     """Pure. Median total (price + postage) of the search results that are this exact card in bucket `b`
     (graded/played/other-language/junk/risky-seller listings dropped, then accessories under 40 % of the median
     and outliers). Returns (median, n) or (None, 0)."""
@@ -802,7 +948,7 @@ def searched_value(items, b, name_en, number, lang, stamp=False):
         if not (it.get("price") or {}).get("value") or not it.get("title"):
             continue
         t = round(float(it["price"]["value"]) + _ship(it), 2)
-        if ask_bucket(it) == b and title_ok(it["title"], [first], number=number, lang=lang, stamp=stamp) and not risky_seller(it, t):
+        if ask_bucket(it) == b and title_ok(it["title"], [first], number=number, lang=lang, stamp=stamp, sealed=sealed) and not risky_seller(it, t):
             totals.append(t)
     if not totals:
         return None, 0
@@ -927,7 +1073,7 @@ def blended_market(card_key, grader=None, grade=None, condition="NM"):
     """(value, stats, basis) from stored eBay data: blend() of this bucket's sales (item price) and today's tracked
     listings. Graded buckets never mix with raw; played raw = the Raw blend x condition multiplier. Listings of
     your own (posted from this app) are left out so your price never feeds itself. (None, None, None) if no data."""
-    b, mult, tag = _bucket_mult(grader, grade, condition)
+    b = _bucket(grader, grade)
     lang, num = card_key.split(":", 1)[0], card_number(card_key)
     solds = [(r["price"], r["sold_at"], r["bo"]) for r in db.q(
         "SELECT price, sold_at, COALESCE(best_offer, 0) bo, title, source FROM sales WHERE card_key=? AND bucket=?",
@@ -947,24 +1093,24 @@ def blended_market(card_key, grader=None, grade=None, condition="NM"):
     parts = ([f"{r['n_sold']} sold (weight {r['n_eff']})"] if r["n_sold"] else []) + \
             ([f"{r['m']} listings × {sold_per_ask(statistics.median(asks))[0]} (weight {r['k']})"] if r["m"] else [])
     stats = {**r, "kind": "blend", "n": r["n_sold"] + r["m"], "low_confidence": bool(r["check"])}
-    return round(r["market"] * mult, 2), stats, f"{b}{tag} · eBay blend: " + " + ".join(parts) + \
+    val, tag = _cond(r["market"], condition, bool(grader), _pts(card_key, condition, grader))
+    return val, stats, f"{b}{tag} · eBay blend: " + " + ".join(parts) + \
         (" · fast-moving market: recent sales weighted more" if moving else "")
 
 
-def _bucket_mult(grader, grade, condition):
-    b = f"{grader.upper()} {grade}" if grader else "Raw"
-    mult, learned = (1.0, "") if grader else condition_mult(condition)
-    return b, mult, (f" × {mult}{learned}" if mult != 1 else "")
+def _bucket(grader, grade):
+    return f"{grader.upper()} {grade}" if grader else "Raw"
 
 
 def sold_item_market(card_key, grader=None, grade=None, condition="NM"):
     """Market as pokepulse quotes it: median eBay sold price WITHOUT postage (>=3 sales, summarize's rules).
     Raw LP/MP/HP = the Raw median × condition multiplier. (value, stats, basis) or (None, None, None)."""
-    b, mult, tag = _bucket_mult(grader, grade, condition)
+    b = _bucket(grader, grade)
     s = values(card_key, postage=False).get(b)
     if not s or s["n"] < 3:
         return None, None, None
-    return round(s["market"] * mult, 2), s, f"{b}{tag} · eBay sold ×{s['n']} ({s['window']}), median without postage"
+    val, tag = _cond(s["market"], condition, bool(grader), _pts(card_key, condition, grader))
+    return val, s, f"{b}{tag} · eBay sold ×{s['n']} ({s['window']}), median without postage"
 
 
 def item_market(card_key, grader=None, grade=None, condition="NM"):
@@ -972,16 +1118,17 @@ def item_market(card_key, grader=None, grade=None, condition="NM"):
     v = sold_item_market(card_key, grader, grade, condition)
     if v[0] is not None:
         return v
-    b, mult, tag = _bucket_mult(grader, grade, condition)
+    b = _bucket(grader, grade)
     a = ask_values(card_key).get(b)
     if not a:
         return None, None, None
     r, note = sold_per_ask(a["market"])
-    return round(a["market"] * r * mult, 2), {**a, "kind": "estimate"}, \
+    val, tag = _cond(round(a["market"] * r, 2), condition, bool(grader), _pts(card_key, condition, grader))
+    return val, {**a, "kind": "estimate"}, \
         f"{b}{tag} · estimate: {a['n']} listings' median {note} (no solds yet)"
 
 
-def searched_market(name_en, number, lang, grader=None, grade=None, condition="NM", stamp=False):
+def searched_market(name_en, number, lang, grader=None, grade=None, condition="NM", stamp=False, sealed=False):
     """Estimated sold price (without postage) from one live eBay UK search for '<name> <number>' (e.g.
     'Charizard ex 183/165'): the median fixed-price listing in the same condition × SOLD_PER_ASK.
     Raw LP/MP/HP = × condition multiplier. (value, stats, basis), or (None, None, None) when nothing matches."""
@@ -990,13 +1137,20 @@ def searched_market(name_en, number, lang, grader=None, grade=None, condition="N
     if grader and not grade:
         return None, None, None   # graded but grade unknown: no bucket to price from
     q = re.sub(r"\s*&\s*", " & ", f"{name_en.strip()} {number.strip()}") + lang_word(lang) \
-        + (" pokemon center" if stamp else "")
-    b, mult, tag = _bucket_mult(grader, grade, condition)
-    value, n = searched_value(ebay.search_active(q), b, name_en, number, lang, stamp)
+        + (" pokemon center" if stamp else "") + (" sealed" if sealed else "")
+    b = _bucket(grader, grade)
+    items = ebay.search_active(q)
+    value, n = searched_value(items, b, name_en, number, lang, stamp, sealed)
     if value is None:
         return None, None, None
     r, note = sold_per_ask(value)
-    return round(value * r * mult, 2), {"kind": "search", "n": n, "low_confidence": n < 3}, \
+    first = re.split(r"[\s&]+", name_en.strip())[0]
+    pts = None if grader or condition in (None, "NM") else condition_points(   # the same search's played copies
+        [(it["title"], round(float(it["price"]["value"]) + _ship(it), 2)) for it in items
+         if (it.get("price") or {}).get("value") and it.get("title") and ask_bucket(it) in ("Raw", "Raw played")
+         and title_ok(it["title"], [first], number=number, lang=lang, stamp=stamp, sealed=sealed)])
+    val, tag = _cond(round(value * r, 2), condition, bool(grader), pts)
+    return val, {"kind": "search", "n": n, "low_confidence": n < 3}, \
         f"{b}{tag} · estimate: eBay search '{q}' median of {n} {note} (no solds yet)"
 
 
@@ -1007,20 +1161,21 @@ def market_for(card_key, grader=None, grade=None, condition="NM", card=None, buc
     stats['kind'] = override / sold / asks / thin. Raw LP/MP/HP = NM value × condition multiplier.
     bucket: explicit bucket with no condition multiplier (sealed products use "Sealed")."""
     b = bucket or (f"{grader.upper()} {grade}" if grader else "Raw")
-    mult, learned = (1.0, "") if grader or bucket else condition_mult(condition)
-    tag = f" × {mult}{learned}" if mult != 1 else ""
-    v = lambda x: round(x * mult, 2)
+    def found(nm, stats, basis):
+        val, tag = _cond(nm, condition, bool(grader or bucket), _pts(card_key, condition, grader or bucket))
+        return val, stats, f"{b}{tag} · " + basis
+
     o = db.setting(f"override:{card_key}:{b}")
     if o and o.get("value"):
-        return v(o["value"]), {"kind": "override", "n": None}, f"{b}{tag} · manual override"
+        return found(o["value"], {"kind": "override", "n": None}, f"manual override")
     sold, ask = values(card_key).get(b), ask_values(card_key).get(b)
     if sold and sold["n"] >= 3:
         extra = ", incl. Best Offer" if sold["incl_best_offer"] else ""
-        return v(sold["market"]), sold, f"{b}{tag} · sold ×{sold['n']} ({sold['window']}, {'/'.join(sold['sources'])}{extra})"
+        return found(sold["market"], sold, f"sold ×{sold['n']} ({sold['window']}, {'/'.join(sold['sources'])}{extra})")
     if ask and ask["n"] >= 3:
-        return v(ask["low_q"]), ask, f"{b}{tag} · asks ×{ask['n']} (low quartile)"
+        return found(ask["low_q"], ask, f"asks ×{ask['n']} (low quartile)")
     if sold:
-        return v(sold["market"]), {**sold, "kind": "thin"}, f"{b}{tag} · thin: {sold['n']} sale{'s' * (sold['n'] > 1)}"
+        return found(sold["market"], {**sold, "kind": "thin"}, f"thin: {sold['n']} sale{'s' * (sold['n'] > 1)}")
     if ask:
-        return v(ask["market"]), {**ask, "kind": "thin"}, f"{b}{tag} · thin: {ask['n']} listing{'s' * (ask['n'] > 1)}"
+        return found(ask["market"], {**ask, "kind": "thin"}, f"thin: {ask['n']} listing{'s' * (ask['n'] > 1)}")
     return None, None, b

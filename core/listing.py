@@ -71,7 +71,7 @@ LANG_NAME = {"ja": "Japanese", "zh": "Chinese"}   # anything else is English
 
 def title_for(d):
     cond = f"{d['grader']} {d['grade']}" if d["graded"] else d["condition"] or "NM"
-    parts = [d["name"], d["number"], d.get("stamp") and f"{d['stamp']} Stamp", d["set_name"], d.get("rarity") or "",
+    parts = [d["name"], d["number"], d.get("stamp") and f"{d['stamp']} Stamp", d.get("sealed") and "Sealed", d["set_name"], d.get("rarity") or "",
              LANG_NAME.get(d["language"], ""), cond, "Pokemon Card"]
     t = re.sub(r"\s+", " ", " ".join(p for p in parts if p)).strip()
     while len(t) > 80 and d.get("rarity") and d["rarity"] in t:  # drop rarity first, then truncate
@@ -136,13 +136,14 @@ def price_draft(d, strategy, pct):
     market, stats, basis = (None, None, None)
     first = d["name"].split(" ")[0]
     pool = ThreadPoolExecutor(1)   # the cheapest-listing lookup runs alongside the market lookup below
-    stamp = bool(d.get("stamp"))   # stamped copy: priced only off stamped listings, never the stored plain-card data
+    stamp, sealed = bool(d.get("stamp")), bool(d.get("sealed"))   # stamped / still-sealed copies: priced only off
+    special = stamp or sealed                                        # listings like them, never stored plain-card data
     low = pool.submit(ebay.lowest_listing, f"{d['name']} {d['number'].split('/')[0]}" + prices.lang_word(lang)
-                      + (" pokemon center" if stamp else ""),
-                      lambda t: prices.title_ok(t, [first], number=d["number"], lang=lang, stamp=stamp),
+                      + (" pokemon center" if stamp else "") + (" sealed" if sealed else ""),
+                      lambda t: prices.title_ok(t, [first], number=d["number"], lang=lang, stamp=stamp, sealed=sealed),
                       d["grader"] if d["graded"] else None, d["grade"], d["condition"] or "NM")
     pool.shutdown(wait=False)
-    if card_key and not stamp:
+    if card_key and not special:
         try:
             prices.refresh(card_key, prices.card_query(d["name"], d["number"], lang, d["variant"]))
         except prices.SoldCompsError as e:
@@ -154,12 +155,12 @@ def price_draft(d, strategy, pct):
             d.setdefault("errors", []).append(str(e))
         prices.follow(card_key, 3, "draft", d["name"], d["number"])
     grader = d["grader"] if d["graded"] else None
-    if card_key and not stamp:   # eBay solds (weighted more) blended with today's listings, item price without postage
+    if card_key and not special:   # eBay solds (weighted more) blended with today's listings, item price without postage
         market, stats, basis = prices.blended_market(card_key, grader, d["grade"], d["condition"])
     if market is None:
         try:   # nothing stored (card not in the catalogue, or no data yet): live eBay search for 'name number'
             market, stats, basis = prices.searched_market(d["name"], d["number"], lang, grader, d["grade"], d["condition"],
-                                                          stamp)
+                                                          stamp, sealed)
         except (ebay.EbayError, ebay.requests.RequestException) as e:   # eBay down/timeout: fall back, don't crash
             d.setdefault("errors", []).append(str(e))
     d["price_check"] = (stats or {}).get("check") or ([] if market else ["no eBay data: set the price"])
@@ -198,22 +199,42 @@ def build_draft(front, back, strategy, pct, card=None):
          "name": read.name_en, "number": catalog.printed_number(c) if c else read.number,
          "set_name": (c["set"]["name"] if c and lang == "en" else read.set_name_en) or read.set_code or "",
          "rarity": string.capwords(c.get("rarity") or "") if c else None, "variant": read.variant, "stamp": read.stamp,
+         "sealed": bool(getattr(read, "sealed", False)),
          "graded": read.graded, "grader": read.grader, "grade": read.grade, "cert_number": read.cert_number,
          "condition": None if read.graded else (read.condition or "NM")}
     stats = price_draft(d, strategy, pct)
     d["title"], d["description"], d["aspects"] = title_for(d), description_for(d, read), aspects_for(d)
     d["warnings"] = warnings(d["price"], d["market"], stats, read, bool(c)) + \
-        ([d["strategy_warning"]] if d["strategy_warning"] else []) + (["Several catalog matches — pick the right one"] if len(cands) > 1 else [])
+        ([d["strategy_warning"]] if d["strategy_warning"] else []) + (["Several catalog matches — pick the right one"] if len(cands) > 1 else []) \
+        + ([read.condition_check] if getattr(read, "condition_check", None) else [])
     return d
+
+
+def set_condition(d, condition):
+    """Change a raw draft's condition in place; its title and description follow unless you've written your own.
+    NM drops the whitening note the photos gave."""
+    read = vision.OcrRead(**d["read"]) if d.get("read") else None
+    auto_title = d.get("title") == title_for(d)
+    auto_desc = read is not None and d.get("description") == description_for(d, read)
+    d["condition"] = condition or "NM"
+    if read and d["condition"] == "NM":
+        read.condition_notes = []
+        d["read"]["condition_notes"] = []
+    if auto_title:
+        d["title"] = title_for(d)
+    if auto_desc:
+        d["description"] = description_for(d, read)
 
 
 def apply_grid_row(d, title, condition, price, strategy, pct):
     """Apply one review-grid row to a draft dict in place (same rules as the form: typed price wins)."""
     old_price = d.get("price")
     changed_cond = (not d.get("graded")) and (condition or "NM") != (d.get("condition") or "NM")
-    d.update(title=title[:80], price=price)
-    if not d.get("graded"):
-        d["condition"] = condition or "NM"
+    if title[:80] != d.get("title"):
+        d["title"] = title[:80]
+    d["price"] = price
+    if changed_cond:
+        set_condition(d, condition)
     if needs_reprice(old_price, price, False, changed_cond, False):
         price_draft(d, strategy, pct)
     d["aspects"] = aspects_for(d)

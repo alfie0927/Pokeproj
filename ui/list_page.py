@@ -297,6 +297,9 @@ def draft_details(r, d):
             graded = f1.checkbox("Graded slab", d["graded"])
             stamp = f1.checkbox("Pokémon Center stamp", bool(d.get("stamp")),
                                 help="Stamped copy: priced only against other stamped listings, and the title says so")
+            sealed = f1.checkbox("Sealed promo (in its wrapper)", bool(d.get("sealed")),
+                                 help="Still in its plastic: priced only against other sealed listings, the title "
+                                      "says Sealed, and the condition stays NM")
             grader = f2.selectbox("Grader", list(ebay.GRADER_IDS), index=list(ebay.GRADER_IDS).index(d["grader"]) if d["grader"] in ebay.GRADER_IDS else 0)
             grade = f2.selectbox("Grade", list(ebay.GRADE_IDS), index=list(ebay.GRADE_IDS).index(str(d["grade"])) if str(d["grade"]) in ebay.GRADE_IDS else 0)
             cert = f3.text_input("Cert number", d.get("cert_number") or "")
@@ -321,20 +324,28 @@ def draft_details(r, d):
                 listing.cond_key(d["graded"], d["grader"], d["grade"], d["condition"])
             old_price = d.get("price")
             changed_own = abs(own - float(d.get("own_market") or 0)) > 0.004
-            changed_stamp = stamp != bool(d.get("stamp"))
-            if changed_stamp:   # stamped and plain are priced apart; the title gains or loses 'Pokemon Center Stamp'
-                d["stamp"] = "Pokemon Center" if stamp else None
-                title = listing.title_for({**d, "graded": graded, "grader": grader, "grade": grade, "condition": cond}) \
-                    if title == d["title"] else title
+            changed_stamp = stamp != bool(d.get("stamp")) or sealed != bool(d.get("sealed"))
+            if sealed and not graded:
+                cond = "NM"
+                changed_cond = d["condition"] != "NM"
+            old_title, old_desc = d["title"], d["description"]
+            auto_title = title == old_title == listing.title_for(d)   # untouched: follows condition, stamp, card
+            d["stamp"] = "Pokemon Center" if stamp else None   # stamped / sealed / plain copies are priced apart
+            d["sealed"] = sealed
+            if not graded and changed_cond:
+                listing.set_condition(d, cond)                 # the description's condition follows too
             d["own_market"] = own or None
             d.update(graded=graded, grader=grader if graded else None, grade=grade if graded else None,
-                     cert_number=cert if graded else None, condition=None if graded else cond,
-                     price=price, title=title, description=desc)
+                     cert_number=cert if graded else None, condition=None if graded else cond, price=price,
+                     title=title if title != old_title else d["title"],
+                     description=desc if desc != old_desc else d["description"])
             if changed_card:
                 cc = catalog.card(d["language"], card_id)
                 d.update(card_id=card_id, card_key=f"{d['language']}:{card_id}", image_ref=catalog.image(cc),
                          number=catalog.printed_number(cc), rarity=string.capwords(cc.get("rarity") or ""),
                          set_name=cc["set"]["name"] if d["language"] == "en" else d["set_name"])
+            if auto_title:
+                d["title"] = listing.title_for(d)
             if listing.needs_reprice(old_price, price, changed_card, changed_cond or changed_own or changed_stamp, reprice):
                 listing.price_draft(d, d.get("strategy") or db.setting("strategy"), db.setting("pct_below"))
             d["aspects"] = listing.aspects_for(d)

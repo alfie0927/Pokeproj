@@ -669,6 +669,8 @@ def apply_label(res, lab):
 class OcrRead(CardRead):
     """CardRead plus the catalog cards the OCR backend already resolved (first = best match)."""
     candidate_ids: Optional[list[str]] = None
+    condition_check: Optional[str] = None   # why to double-check the condition the photos gave
+    sealed: bool = False                    # a promo still in its plastic wrapper
 
 
 # Characters OCR mixes up in the italic number font -> one canonical form ('TGBO' reads as 'TG30').
@@ -789,7 +791,115 @@ def _ocr(front_path, back_path, quick=False):
         res = _resolve(card, straight, quick)
         if res.candidate_ids:   # one card, or a short list to pick from (re-reading the raw photo cost 8-10 s
             break               # and came back with the same list)
-    return apply_label(res, lab) if lab else res
+    if lab:
+        return apply_label(res, lab)
+    if not quick and not res.graded and isinstance(back_path, (str, os.PathLike)):
+        try:
+            res.sealed = looks_sealed(wrapper_score(back_path))
+        except Exception:
+            pass
+        if res.sealed:   # in its wrapper: glare on the plastic would read as whitening, and it's unplayed anyway
+            res.condition, res.condition_check = "NM", ("Looks sealed in its plastic wrapper (creases and glare "
+                                                        "round the card): untick Sealed if it isn't")
+            return res
+        try:
+            score = back_wear(back_path)
+        except Exception:
+            score = None
+        res.condition, note, res.condition_check = condition_from_wear(score)
+        res.condition_notes = [note] if note else []
+    return res
+
+
+# Whitening on the back's blue border: share of the outer 1.2 % ring (of the card's width) that is pale. Set on your
+# own scans/photos (2026-12-06): clean 0.00-0.02, a few specks 0.03-0.05, a white line round the corners 0.08+.
+WEAR_LP, WEAR_MP = 0.055, 0.15
+
+
+def back_wear(path):
+    """Pure-ish (reads the photo). Whitening score of a card back photo, or None when it can't be judged: not a
+    back's blue border (a front, a slab), or the card runs off the photo's edge."""
+    import cv2
+    import numpy as np
+    im = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+    im.thumbnail((1600, 1600))
+    a = np.asarray(im)
+    h, w = a.shape[:2]
+    m = max(3, int(min(h, w) * 0.01))
+    frame = np.concatenate([a[:m].reshape(-1, 3), a[-m:].reshape(-1, 3), a[:, :m].reshape(-1, 3),
+                            a[:, -m:].reshape(-1, 3)]).astype(int)
+    mask = ((np.abs(a.astype(int) - np.median(frame, 0)).sum(2) > 60) * 255).astype(np.uint8)   # not background
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    cs, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not cs:
+        return None
+    c = cv2.convexHull(max(cs, key=cv2.contourArea))
+    rw, rh = cv2.minAreaRect(c)[1]
+    if cv2.contourArea(c) < 0.2 * h * w or not 0.6 < min(rw, rh) / max(rw, rh) < 0.8:
+        return None
+    pts = c.reshape(-1, 2)
+    if ((pts[:, 0] < 4) | (pts[:, 0] > w - 5) | (pts[:, 1] < 4) | (pts[:, 1] > h - 5)).any():
+        return None                                  # card cut off by the photo's edge
+    card = np.zeros((h, w), np.uint8)
+    cv2.drawContours(card, [c], -1, 255, -1)
+    dist = cv2.distanceTransform(card, cv2.DIST_L2, 5) / min(rw, rh)
+    hsv = cv2.cvtColor(a, cv2.COLOR_RGB2HSV)
+    blue = (hsv[..., 0] >= 100) & (hsv[..., 0] <= 135) & (hsv[..., 1] > 80)
+    if blue[(dist >= 0.015) & (dist < 0.035)].mean() < 0.6:
+        return None                                  # no blue back border here
+    pale = (hsv[..., 1] < 80) & (hsv[..., 2] > 140)
+    return round(float(pale[(card > 0) & (dist < 0.012)].mean()), 4)
+
+
+def wrapper_score(path):
+    """(crinkle edges, shine) just outside a card back compared with the background further out, or None when no
+    English back is found or the photo is cropped tight. A promo sealed in its plastic shows creases and glare round
+    the card; your bare cards score ~0 (max 0.006 over 138 photos, 2026-12-06)."""
+    import cv2
+    import numpy as np
+    im = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+    im.thumbnail((1600, 1600))
+    a = np.asarray(im)
+    h, w = a.shape[:2]
+    hsv = cv2.cvtColor(a, cv2.COLOR_RGB2HSV)
+    blue = (((hsv[..., 0] >= 100) & (hsv[..., 0] <= 135) & (hsv[..., 1] > 80)) * 255).astype(np.uint8)
+    cs, _ = cv2.findContours(cv2.morphologyEx(blue, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8)),
+                             cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cs:
+        return None
+    rect = cv2.minAreaRect(max(cs, key=cv2.contourArea))
+    bw, bh = rect[1]
+    if bw * bh < 0.08 * h * w or not 0.6 < min(bw, bh) / max(bw, bh) < 0.8:
+        return None
+    card = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(card, [np.int32(cv2.boxPoints(rect))], 255)
+    grow = lambda f: cv2.dilate(card, np.ones((max(3, int(min(bw, bh) * f)),) * 2, np.uint8)) > 0
+    d1, d2, d3, d4 = (grow(f) for f in (0.03, 0.12, 0.18, 0.30))
+    ring, far = d2 & ~d1, d4 & ~d3
+    if ring.sum() < 1000 or far.sum() < 1000:
+        return None
+    edge = cv2.Canny(cv2.GaussianBlur(cv2.cvtColor(a, cv2.COLOR_RGB2GRAY), (3, 3), 0), 60, 160) > 0
+    shine = (hsv[..., 2] > 200) & (hsv[..., 1] < 60)
+    return float(edge[ring].mean() - edge[far].mean()), float(shine[ring].mean() - shine[far].mean())
+
+
+def looks_sealed(score):
+    """Pure. ponytail: thresholds set only against bare cards (none trip them); tune on your own sealed photos."""
+    return bool(score) and (score[0] > 0.02 or score[1] > 0.03)
+
+
+def condition_from_wear(score):
+    """Pure. (condition, note for buyers or None, warning for you or None) from back_wear(): NM or LP only. Creases
+    and black marks aren't measured, and a false MP would undersell the card: MP / HP are yours to set."""
+    if score is None:
+        return "NM", None, "Condition not checked: the back photo couldn't be judged. Check it's NM"
+    if score >= WEAR_MP:   # never MP by itself: a scan with junk on one edge scores this high, and MP is ~25 % off
+        return "LP", "Whitening on the back edges and corners", \
+            f"Heavy whitening on the back ({score:.0%} of the edge): set to LP, check the photos, it may be MP"
+    if score >= WEAR_LP:
+        return "LP", "Light whitening on the back edges and corners", \
+            f"Condition LP from whitening on the back ({score:.0%} of the edge): check the photos"
+    return "NM", None, None
 
 
 def bottom_reads(lines, straight=True):

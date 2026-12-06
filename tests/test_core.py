@@ -340,7 +340,7 @@ def test_market_priority():
             [(f"a{i}", "2026-11-07", k, "Raw", "t", v, "") for i, v in enumerate([90.0, 95.0, 100.0])])
     v, st_, basis = prices.market_for(k)
     assert v == 92.5 and st_["kind"] == "asks" and "asks ×3 (low quartile)" in basis, basis   # cheaper asks sell
-    assert prices.market_for(k, condition="LP")[0] == 74.0                               # 92.5 × 0.8 (setting)
+    assert prices.market_for(k, condition="LP")[0] == round(92.5 * prices.COND_DEFAULT[30]["LP"], 2)   # NM £30-100
     assert not prices.solid(st_)                                                         # 3 asks: not enough for deals
     db.many(prices.SALE_INSERT,
             [(f"s{i}", k, "Raw", "t", v, 0, "2026-11-0" + str(i + 1), "", "", "ebay", 0) for i, v in enumerate([80.0, 82.0, 84.0])])
@@ -353,7 +353,7 @@ def test_market_priority():
     assert v == 30.0 and st_["kind"] == "thin" and "thin: 1 sale" in basis and not prices.solid(st_)
     db.set_setting(f"override:{k}:Raw", {"value": 50.0})
     assert prices.market_for(k) == (50.0, {"kind": "override", "n": None}, "Raw · manual override")
-    assert prices.market_for(k, condition="LP")[0] == 40.0
+    assert prices.market_for(k, condition="LP")[0] == round(50 * prices.COND_DEFAULT[30]["LP"], 2)
 
 
 def test_item_market():
@@ -369,7 +369,7 @@ def test_item_market():
                                  for i, p in enumerate([29.3, 29.82, 31.9])])
     v, st_, basis = prices.item_market(k)
     assert v == 29.82 and "without postage" in basis                    # not 32.52 (with postage)
-    assert prices.item_market(k, condition="LP")[0] == round(29.82 * 0.8, 2)
+    assert prices.item_market(k, condition="LP")[0] == round(29.82 * prices.COND_DEFAULT[10]["LP"], 2)
 
 
 def test_title_junk():
@@ -385,11 +385,89 @@ def test_title_junk():
     assert prices.junk_title("Charizard ex 199/165 Keyring") and not prices.junk_title("Charizard ex 199/165 NM")
 
 
-def test_played_ratio():
-    rows = [(f"c{i}", b, t) for i in range(10) for b, t in (("Raw", 10.0), ("Raw played", 7.0)) for _ in range(3)]
-    assert prices.played_ratio_from(rows) == (0.7, 10)
-    assert prices.played_ratio_from(rows[:-6]) == (None, 9)                               # 9 cards: not enough yet
-    assert prices.played_ratio_from(rows[:5]) == (None, 0)                                # needs 3 of each per card
+def test_condition_mults():
+    tc = prices.title_condition
+    assert tc("Charizard 4/102 Base Set") == "NM" and tc("Charizard 4/102 LP") == "LP"
+    assert tc("Charizard Moderately Played") == "MP" and tc("Charizard damaged crease") == "HP"
+    assert tc("Charizard Heavily Played") == "HP" and tc("Charizard 120 HP holo") == "NM"   # HP stat, not a grade
+    assert tc("Charizard played") is None and tc("Charizard LP/MP") is None
+    # 10 cards worth ~£50 NM: LP at 90 %, MP at 60 %; nothing in the other bands -> defaults / band below
+    rows = [(f"c{i}", t, v) for i in range(10) for t, v in (("x NM", 50), ("x", 50), ("x", 50), ("x LP", 45), ("x MP", 30))]
+    table, n = prices.condition_mults_from(rows)
+    assert n == 10 and table[30] == {"LP": 0.9, "MP": 0.6, "HP": 0.6}    # HP <= MP
+    assert table[0] == prices.COND_DEFAULT[0] and table[100] == table[30]
+    import unittest.mock as um
+    with um.patch.object(prices.db, "setting", lambda k, d=None: None):
+        assert prices.condition_mult("NM", 50) == (1.0, "")
+        assert prices.condition_mult("MP", 50)[0] == prices.COND_DEFAULT[30]["MP"]
+        assert prices.condition_mult("MP", 5)[0] == prices.COND_DEFAULT[0]["MP"]
+        assert prices._cond(50.0, "MP")[0] == round(50 * prices.COND_DEFAULT[30]["MP"], 2)
+        assert prices._cond(50.0, "MP", graded=True) == (50.0, "")
+
+
+def test_sealed_titles():
+    sc = prices.sealed_card
+    assert sc("Flareon EX 014/131 Stamped Sealed Promo") and sc("Pikachu SVP 101 promo sealed")
+    assert not sc("Charizard ex 199/165 pulled from sealed packs") and not sc("fresh from sealed booster NM")
+    assert prices.title_ok("Pikachu 101 sealed promo", ["Pikachu"], sealed=True)
+    assert not prices.title_ok("Pikachu 101 promo", ["Pikachu"], sealed=True)
+    assert not prices.title_ok("Pikachu 101 sealed promo", ["Pikachu"], sealed=False)   # plain card: not sealed ones
+    assert prices.title_ok("Pikachu 101 promo from sealed pack", ["Pikachu"], sealed=False)
+    from core import sheet
+    d = {"name": "Pikachu", "number": "101", "set_name": "SVP", "language": "en", "graded": False, "condition": "NM",
+         "sealed": True}
+    assert "Pikachu 101 Sealed SVP" in listing.title_for(d) and sheet.card_label(d) == "Pikachu 101 Sealed"
+
+
+def test_condition_from_photos():
+    import tempfile, os, numpy as np
+    from PIL import Image, ImageDraw
+    from core import vision
+
+    def back(specks=0, wrapper=False):
+        im = Image.new("RGB", (1000, 1300), (20, 20, 20))
+        dr = ImageDraw.Draw(im)
+        dr.rounded_rectangle((250, 250, 750, 950), 18, fill=(30, 50, 170))        # blue border
+        dr.rectangle((280, 280, 720, 920), fill=(150, 170, 210))                   # the art
+        rng = np.random.default_rng(1)
+        for _ in range(specks):                                                    # whitening on the edge
+            x, y = rng.integers(250, 750), rng.choice([251, 948])
+            dr.ellipse((x - 3, y - 2, x + 3, y + 2), fill=(235, 235, 235))
+        if wrapper:                                                                # crinkled plastic round it
+            for _ in range(250):
+                x, y = rng.integers(200, 800), rng.integers(200, 1000)
+                dr.line((x, y, x + rng.integers(-40, 40), y + rng.integers(-40, 40)), fill=(240, 240, 240), width=2)
+            dr.rounded_rectangle((250, 250, 750, 950), 18, outline=(30, 50, 170), width=30)
+        f = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
+        im.save(f.name)
+        return f.name
+
+    clean, worn, worse, wrapped = back(), back(40), back(300), back(wrapper=True)
+    try:
+        assert vision.condition_from_wear(vision.back_wear(clean))[0] == "NM"
+        assert vision.condition_from_wear(vision.back_wear(worn))[0] == "LP"
+        c, _, warn = vision.condition_from_wear(vision.back_wear(worse))
+        assert c == "LP" and "may be MP" in warn                    # never MP by itself
+        assert not vision.looks_sealed(vision.wrapper_score(clean)) and vision.looks_sealed(vision.wrapper_score(wrapped))
+    finally:
+        for f in (clean, worn, worse, wrapped):
+            os.unlink(f)
+    assert vision.condition_from_wear(None)[0] == "NM" and "check" in vision.condition_from_wear(None)[2].lower()
+    # a condition change carries into the title (and an LP note back to NM is dropped)
+    read = vision.OcrRead(pair_ok=True, language="en", name_en="Mew", name_printed="Mew", number="53/108",
+                          set_code=None, set_name_en=None, variant="normal", graded=False, grader=None, grade=None,
+                          cert_number=None, condition="LP", condition_notes=["Light whitening"], condition_summary="x",
+                          uncertain_fields=[])
+    d = {"name": "Mew", "number": "53/108", "set_name": "Roaring Skies", "language": "en", "graded": False,
+         "grader": None, "grade": None, "condition": "LP", "read": read.model_dump()}
+    d["title"], d["description"] = listing.title_for(d), listing.description_for(d, read)
+    listing.set_condition(d, "MP")
+    assert " MP " in d["title"] and "Moderately Played" in d["description"]
+    listing.set_condition(d, "NM")
+    assert " NM " in d["title"] and "whitening" not in d["description"]
+    d["title"] = "My own title"
+    listing.set_condition(d, "HP")
+    assert d["title"] == "My own title"
 
 
 def test_refresh_plan():
@@ -1127,6 +1205,33 @@ def test_pokemon_center_stamp():
     assert "Fennekin 080 Pokemon Center Stamp" in listing.title_for(d)
     assert sheet.card_label(d) == "Fennekin 080 Pokemon Center"
     assert "Center" not in listing.title_for({**d, "stamp": None})
+
+
+def test_condition_curve():
+    cr = prices.curve_ratio
+    nm = lambda n=3: [("Mew 53/108 NM", 100.0)] * n
+    # this card's own copies: NM 100, LP 90, HP 50 (2 copies each played)
+    pts = prices.condition_points(nm() + [("Mew LP", 90.0)] * 2 + [("Mew heavily played", 50.0)] * 2)
+    assert pts == {0: (1.0, 3), 1: (0.9, 2), 3: (0.5, 2)}
+    r, how = cr(pts, "MP")                               # between LP 0.9 and HP 0.5, from a quadratic through all 3
+    assert 0.5 <= r <= 0.9 and "LP" in how and "HP" in how
+    # only NM and HP: a line, so LP sits a third of the way down (nearer NM), MP two thirds
+    pts2 = prices.condition_points(nm() + [("Mew damaged", 40.0)] * 2)
+    assert cr(pts2, "LP")[0] == 0.8 and cr(pts2, "MP")[0] == 0.6
+    # 3+ copies in my condition: their median, no curve needed
+    assert cr(prices.condition_points(nm() + [("Mew LP", 70.0), ("Mew LP", 80.0), ("Mew LP", 75.0)]), "LP")[0] == 0.75
+    # nothing worse than MP: no curve (falls back to the set share of NM)
+    assert cr(prices.condition_points(nm() + [("Mew LP", 90.0)] * 2), "MP") is None
+    assert prices.condition_points([("Mew LP", 90.0)] * 5) == {}        # no NM copies to compare with
+    # LP / MP dearer than NM (a cheaper printing mixed into the plain titles): no curve
+    assert prices.condition_points([("Venusaur 15/102", 24.0)] * 5 + [("Venusaur 15/102 LP", 40.0)] * 3) == {}
+    # titles that say NM win over titles that say nothing
+    assert prices.condition_points([("Venusaur 15/102", 24.0)] * 5 + [("Venusaur 15/102 NM", 50.0)] * 3
+                                   + [("Venusaur 15/102 LP", 40.0)] * 3) == {0: (1.0, 3), 1: (0.8, 3)}
+    import unittest.mock as um
+    with um.patch.object(prices.db, "setting", lambda k, d=None: None):
+        assert prices._cond(100.0, "MP", points=pts2) == (60.0, " × 0.60 MP from this card's NM×3/HP×2 copies")
+        assert prices._cond(100.0, "MP")[0] == round(100 * prices.COND_DEFAULT[100]["MP"], 2)   # fallback
 
 
 if __name__ == "__main__":

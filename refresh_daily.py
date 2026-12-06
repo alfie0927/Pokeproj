@@ -44,6 +44,7 @@ def main():
     budget = db.setting("browse_budget")
     print(f"{len(plan)} followed cards due; Browse calls used today {before}/{budget}", file=sys.stderr)
     totals = prices.refresh_followed(plan, max_calls=int(0.4 * budget))   # leaves the rest for the deal scanner
+    _, totals["condition_cards"] = prices.refresh_condition_mults()      # LP/MP/HP prices vs NM, from listings
     if os.environ.get("EBAY_REFRESH_TOKEN"):
         try:
             totals["own"] = prices.sync_own_sales()

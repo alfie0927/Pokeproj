@@ -85,7 +85,6 @@ DEFAULTS = {
     "postage": 0.0,                # £ you charge buyers; deducted so totals compare fairly
     "tracked_policy": "",          # optional 2nd postage policy (e.g. Tracked 48), used from tracked_over up
     "tracked_over": 20.0, "postage_tracked": 0.0,
-    "mult_LP": 0.8, "mult_MP": 0.6, "mult_HP": 0.4,
     "stale_hours": 24,            # asking-price snapshots (free)
     "sold_stale_hours": 168,      # SoldComps sold comps (free tier is small)
     "eur_gbp": 0.85,               # Cardmarket EU reference only (shown, never used for prices)
