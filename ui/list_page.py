@@ -163,6 +163,7 @@ def _rows(filter_status, text):
     return out
 
 
+@st.fragment   # an edit here reruns only this section, not the upload panel, tiles and live listings
 def review():
     section("2 · Review & accept")
     s = st.session_state.pop("process_summary", None)
@@ -203,8 +204,10 @@ def review():
         "Checks": len([w for w in d.get("warnings", []) if "photo pairing" not in w or "," in w])}
         for r, d in zip(rows, data)])
     graded_opts = sorted({v for v in df["Condition"] if v not in CONDITIONS})
+    st.session_state.grid_key = f"grid_{status}_{text}_{st.session_state.get('grid_v', 0)}"
+    st.session_state.grid_ids = [r["id"] for r in rows]
     edited = st.data_editor(
-        df, hide_index=True, key=f"grid_{status}_{text}_{st.session_state.get('grid_v', 0)}", width="stretch", row_height=64,
+        df, hide_index=True, key=st.session_state.grid_key, width="stretch", row_height=64,
         disabled=["Photo", "#", "Market £", "Cheapest £", "Buyer pays £", "Status", "Checks"],
         column_config={
             "Photo": st.column_config.ImageColumn(width="small"),
@@ -226,9 +229,14 @@ def review():
     changed = [(r, d, e) for r, d, (_, e), (_, o) in zip(rows, data, edited.iterrows(), df.iterrows())
                if any(e[k] != o[k] for k in ("Title", "Condition", "Price £", "Sheet", "Accept"))]
     if changed:   # an edit is kept as soon as you leave the cell: the price you type is the price that's posted
-        save_grid(changed)
-        st.session_state.grid_v = st.session_state.get("grid_v", 0) + 1   # fresh table, read back from the drafts
-        st.rerun()
+        if save_grid(changed):   # saving changed more than you typed (a re-price): fresh table from the drafts
+            st.session_state.grid_v = st.session_state.get("grid_v", 0) + 1
+            try:
+                st.rerun(scope="fragment")
+            except st.errors.StreamlitAPIException:   # this run was the whole page (no fragment rerun allowed)
+                st.rerun()
+        # otherwise no second run: what you typed is already in the table and saved, and the details below are
+        # drawn from the saved draft in this same run, so a price or title edit shows at once
     b2, b3 = st.columns([1.3, 4.3])
     pending = [r["id"] for r, d in zip(rows, data) if r["status"] == "draft" and (d.get("price") or 0) > 0]
     if b2.button(f"Accept all {len(pending)}", disabled=not pending):
@@ -238,7 +246,7 @@ def review():
     b3.caption("Edit condition, price or title right in the table and tick Accept: each change is kept as soon as "
                "you click off it. A price you type is exactly what goes on eBay; changing only the condition "
                "re-prices automatically.")
-    per = 20   # the browser drew every draft's photos and fields at once: 135 drafts made each click lag
+    per = 10   # the browser drew every draft's photos and fields at once: 135 drafts made each click lag
     shown = list(zip(rows, data))
     if len(shown) > per:
         n, starts = len(shown), list(range(0, len(shown), per))
@@ -251,13 +259,26 @@ def review():
 
 
 def save_grid(changed):
+    """Save the edited rows. True when a saved draft now differs from what the table shows (a condition change
+    re-priced it): the table must then be rebuilt, or the old edits shown would be saved again."""
     strategy, pct = db.setting("strategy"), db.setting("pct_below")
+    rebuild = False
     for r, d, e in changed:
         cond = e["Condition"] if e["Condition"] in CONDITIONS else d.get("condition")
         listing.apply_grid_row(d, e["Title"], cond, float(e["Price £"] or 0), d.get("strategy") or strategy, pct)
         d["to_sheet"] = bool(e["Sheet"])
         listing.save(r["id"], d, "accepted" if e["Accept"] else ("draft" if r["status"] == "accepted" else r["status"]))
+        rebuild |= grid_view(d) != (e["Title"], e["Condition"], float(e["Price £"] or 0))
+        for key in [x for x in st.session_state if str(x).startswith(f"dd{r['id']}_")]:
+            del st.session_state[key]   # its details box shows the saved draft, not the price it had before
     st.toast(f"Saved {len(changed)} draft(s)")
+    return rebuild
+
+
+def grid_view(d):
+    """Pure. The editable values the review table shows for a draft: (title, condition, price)."""
+    return (d["title"], f"{d['grader']} {d['grade']}" if d.get("graded") else (d.get("condition") or "NM"),
+            float(d.get("price") or 0))
 
 
 def priced_drafts():
@@ -337,6 +358,7 @@ def details_changed(did, reprice=False, status=None):
     type is the price that's posted; a condition, stamp, sealed or card change re-prices unless you typed one."""
     row = db.q("SELECT * FROM drafts WHERE id=?", (did,))[0]
     d = json.loads(row["data_json"])
+    before = grid_view(d)
     ss = st.session_state
     v = lambda f, default: ss.get(f"dd{did}_{f}", default)
     card_id = v("card", d.get("card_id"))
@@ -376,7 +398,10 @@ def details_changed(did, reprice=False, status=None):
     listing.save(did, d, status or row["status"])
     for key in [x for x in ss if str(x).startswith(f"dd{did}_")]:
         del ss[key]                                      # the fields show the saved draft again (new title, price)
-    ss.grid_v = ss.get("grid_v", 0) + 1                  # and so does the table above
+    held = (ss.get(ss.get("grid_key")) or {}).get("edited_rows") or {}
+    row_i = (ss.get("grid_ids") or []).index(did) if did in (ss.get("grid_ids") or []) else None
+    if grid_view(d) != before and (row_i in held or str(row_i) in held):
+        ss.grid_v = ss.get("grid_v", 0) + 1   # the table holds an older edit of this row: it'd be saved again
 
 
 # ---------------------------------------------------------------- 3. post
@@ -453,9 +478,14 @@ def show_post_results():
 def live_market(d):
     if not d.get("card_key"):
         return None
+    return _live_market(d["card_key"], d.get("grader") if d.get("graded") else None, d.get("grade"),
+                        d.get("condition") or "NM")
+
+
+@st.cache_data(ttl=600, show_spinner=False)   # 100 live cards cost ~1 s on every click; market data moves daily
+def _live_market(card_key, grader, grade, condition):
     try:
-        return prices.item_market(d["card_key"], d.get("grader") if d.get("graded") else None, d.get("grade"),
-                                  d.get("condition") or "NM")[0]
+        return prices.item_market(card_key, grader, grade, condition)[0]
     except Exception:
         return None
 
