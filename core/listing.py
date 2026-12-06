@@ -197,7 +197,7 @@ def build_draft(front, back, strategy, pct, card=None):
          "card_key": f"{lang}:{c['id']}" if c else None, "card_id": c and c["id"],
          "image_ref": catalog.image(c) if c else None,
          "name": read.name_en, "number": catalog.printed_number(c) if c else read.number,
-         "set_name": (c["set"]["name"] if c and lang == "en" else read.set_name_en) or read.set_code or "",
+         "set_name": (catalog.set_label(lang, c) if c and lang in ("en", "ja") else read.set_name_en) or read.set_code or "",
          "rarity": string.capwords(c.get("rarity") or "") if c else None, "variant": read.variant, "stamp": read.stamp,
          "sealed": bool(getattr(read, "sealed", False)),
          "graded": read.graded, "grader": read.grader, "grade": read.grade, "cert_number": read.cert_number,
@@ -280,7 +280,7 @@ def import_pairs(pairs, strategy, pct, to_sheet=False, card=None, inventory_id=N
     todo = [j for j in jobs if j[1] is not None]
     from concurrent.futures import as_completed
     with ThreadPoolExecutor(4) as ex:
-        futs = {ex.submit(build_draft, fr, bk, strategy, pct, card): did for did, fr, bk in todo}
+        futs = {ex.submit(_draft_job, fr, bk, strategy, pct, card): did for did, fr, bk in todo}
         for i, fut in enumerate(as_completed(futs)):
             did = futs[fut]
             try:
@@ -298,6 +298,42 @@ def import_pairs(pairs, strategy, pct, to_sheet=False, card=None, inventory_id=N
             if progress:
                 progress(i + 1, len(todo))
     return done, [did for did, _, _ in jobs]
+
+
+THUMBS = ((0, 160), (0, 480), (1, 480))   # (front/back, edge): what the List page shows
+
+
+def thumb(path, edge, mtime=None):
+    """JPEG thumbnail bytes, kept on disk beside the photo (thumbs/): made while the card is read, so opening the
+    List page never decodes full photos (135 drafts took 27 s)."""
+    import io
+    from PIL import ImageOps
+    src = Path(path)
+    mtime = src.stat().st_mtime if mtime is None else mtime
+    saved = src.parent / "thumbs" / f"{src.stem}_{edge}_{int(mtime)}.jpg"
+    if saved.exists():
+        return saved.read_bytes()
+    im = vision.Image.open(src)
+    im.draft("RGB", (edge * 2, edge * 2))   # JPEG: decode at reduced size, several times faster; others ignore it
+    im = ImageOps.exif_transpose(im).convert("RGB")
+    im.thumbnail((edge, edge))
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=80)
+    try:
+        saved.parent.mkdir(exist_ok=True)
+        saved.write_bytes(buf.getvalue())
+    except OSError:
+        pass
+    return buf.getvalue()
+
+
+def _draft_job(front, back, strategy, pct, card):
+    for side, edge in THUMBS:
+        try:
+            thumb((front, back)[side], edge)
+        except Exception:
+            pass   # the page makes it later
+    return build_draft(front, back, strategy, pct, card)
 
 
 def save_new(front, back):
@@ -330,6 +366,8 @@ def delete_drafts(uploads_dir):
         for p in (r["front_path"], r["back_path"]):
             if p and Path(p).parent == Path(uploads_dir):
                 Path(p).unlink(missing_ok=True)
+                for t in (Path(uploads_dir) / "thumbs").glob(f"{Path(p).stem}_*.jpg"):
+                    t.unlink(missing_ok=True)
     return len(rows)
 
 

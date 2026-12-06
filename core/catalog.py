@@ -143,10 +143,67 @@ def printed_number(c):
     return f"{local}/{total}" if local.isdigit() and total else local
 
 
+def _print_id(c):
+    """Pure. What stays the same between a card's Japanese and English printing: category, HP, types, retreat,
+    trainer type and attack damages (the illustrator is matched in the search)."""
+    return (c.get("category"), c.get("hp"), tuple(c.get("types") or []), c.get("retreat"), c.get("trainerType"),
+            tuple(str(a.get("damage") or "") for a in c.get("attacks") or []))
+
+
+def en_counterpart_name(c):
+    """English name of a Japanese card's English printing: same illustrator, category and HP, then the same
+    _print_id. Finds trainers ('Acerola's Mischief') and forms ('Cornerstone Mask Ogerpon ex') the Pokédex number
+    can't. None when no single English name fits."""
+    if not c.get("illustrator"):
+        return None
+    q = f"/en/cards?illustrator={quote(c['illustrator'])}&category={quote(c.get('category') or '')}"         + (f"&hp={c['hp']}" if c.get("hp") else "")
+    briefs = physical(_get(q) or [])
+    if not briefs or len(briefs) > 60:
+        return None
+    names = {x["name"] for x in _cards("en", briefs, limit=60) if _print_id(x) == _print_id(c)}
+    return names.pop() if len(names) == 1 else None
+
+
+# Japanese set codes -> the English names sellers use on eBay ('Ancient Roar SV4K'); others show the code alone
+JA_SETS = {
+    "SV1S": "Scarlet ex", "SV1V": "Violet ex", "SV1a": "Triplet Beat", "SV2P": "Snow Hazard", "SV2D": "Clay Burst",
+    "SV2a": "Pokemon Card 151", "SV3": "Ruler of the Black Flame", "SV3a": "Raging Surf", "SV4K": "Ancient Roar",
+    "SV4M": "Future Flash", "SV4a": "Shiny Treasure ex", "SV5K": "Wild Force", "SV5M": "Cyber Judge",
+    "SV5a": "Crimson Haze", "SV6": "Mask of Change", "SV6a": "Night Wanderer", "SV7": "Stellar Miracle",
+    "SV7a": "Paradise Dragona", "SV8": "Super Electric Breaker", "SV8a": "Terastal Festival ex",
+    "SV9": "Battle Partners", "SV9a": "Heat Wave Arena", "SV10": "The Glory of Team Rocket", "SV11B": "Black Bolt",
+    "SV11W": "White Flare", "M1L": "Mega Brave", "M1S": "Mega Symphonia", "M2": "Inferno X", "M2a": "Mega Dream ex",
+    "S12a": "VSTAR Universe", "S12": "Paradigm Trigger", "S11a": "Incandescent Arcana", "S11": "Lost Abyss",
+    "S10a": "Dark Phantasma", "S10b": "Pokemon GO", "S10P": "Space Juggler", "S10D": "Time Gazer", "S9a": "Battle Region",
+    "S9": "Star Birth", "S8b": "VMAX Climax", "S8a": "25th Anniversary Collection", "S8": "Fusion Arts",
+    "S7R": "Blue Sky Stream", "S7D": "Skyscraping Perfection", "S6a": "Eevee Heroes", "S6H": "Silver Lance",
+    "S6K": "Jet-Black Spirit", "S5a": "Matchless Fighters", "S5I": "Single Strike Master", "S5R": "Rapid Strike Master",
+    "S4a": "Shiny Star V", "S4": "Amazing Volt Tackle", "S3a": "Legendary Heartbeat", "S3": "Infinity Zone",
+    "S2a": "Explosive Walker", "S2": "Rebellion Crash", "S1a": "VMAX Rising", "S1W": "Sword", "S1H": "Shield",
+    "SM12a": "Tag Team GX All Stars", "SM11b": "Dream League", "SM11a": "Remix Bout", "SM11": "Miracle Twin",
+    "SM10b": "Sky Legends", "SM10a": "GG End", "SM10": "Double Blaze", "SM9b": "Full Metal Wall",
+    "SM9a": "Night Unison", "SM9": "Tag Bolt", "SM8b": "GX Ultra Shiny",
+    "SV-P": "SV-P Promo", "S-P": "S-P Promo", "SM-P": "SM-P Promo", "M-P": "M-P Promo",
+}
+
+
+def set_label(lang, c):
+    """Pure. The set as a listing names it: English set name; Japanese 'Ancient Roar SV4K', or the code alone."""
+    sid = (c.get("set") or {}).get("id") or ""
+    if lang == "en":
+        return (c.get("set") or {}).get("name") or ""
+    name = JA_SETS.get(sid) or next((v for k, v in JA_SETS.items() if k.upper() == sid.upper()), None)
+    return f"{name} {sid}" if name and not name.startswith(sid) else (name or sid)
+
+
 def english_name(lang, c):
-    """English name for search queries. Japanese cards: via Pokédex number (None for trainers)."""
+    """English name for search queries. Japanese cards: their English printing's name, else via the Pokédex
+    number (None for a trainer with no English printing found)."""
     if lang == "en":
         return c["name"]
+    found = en_counterpart_name(c) if lang == "ja" else None
+    if found:
+        return found
     dex = (c.get("dexId") or [None])[0]
     if not dex:
         return None

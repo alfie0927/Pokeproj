@@ -419,6 +419,18 @@ def test_sealed_titles():
     assert "Pikachu 101 Sealed SVP" in listing.title_for(d) and sheet.card_label(d) == "Pikachu 101 Sealed"
 
 
+def test_japanese_sets_and_counterparts():
+    from core import catalog
+    assert catalog.set_label("ja", {"set": {"id": "SV4K"}}) == "Ancient Roar SV4K"
+    assert catalog.set_label("ja", {"set": {"id": "SV-P"}}) == "SV-P Promo"
+    assert catalog.set_label("ja", {"set": {"id": "XX9"}}) == "XX9"          # unknown code: the code alone
+    assert catalog.set_label("en", {"set": {"id": "sv08", "name": "Surging Sparks"}}) == "Surging Sparks"
+    jp = {"category": "Pokemon", "hp": 210, "types": ["Fighting"], "retreat": 1, "attacks": [{"damage": 140}]}
+    en = {**jp, "name": "Cornerstone Mask Ogerpon ex", "attacks": [{"damage": "140"}]}
+    assert catalog._print_id(jp) == catalog._print_id(en)
+    assert catalog._print_id(jp) != catalog._print_id({**en, "hp": 220})
+
+
 def test_condition_from_photos():
     import tempfile, os, numpy as np
     from PIL import Image, ImageDraw
@@ -433,11 +445,10 @@ def test_condition_from_photos():
         for _ in range(specks):                                                    # whitening on the edge
             x, y = rng.integers(250, 750), rng.choice([251, 948])
             dr.ellipse((x - 3, y - 2, x + 3, y + 2), fill=(235, 235, 235))
-        if wrapper:                                                                # crinkled plastic round it
-            for _ in range(250):
-                x, y = rng.integers(200, 800), rng.integers(200, 1000)
-                dr.line((x, y, x + rng.integers(-40, 40), y + rng.integers(-40, 40)), fill=(240, 240, 240), width=2)
-            dr.rounded_rectangle((250, 250, 750, 950), 18, outline=(30, 50, 170), width=30)
+        if wrapper:                                                                # glare streaks on the plastic
+            for _ in range(150):
+                x, y = rng.integers(240, 760), rng.integers(240, 960)
+                dr.line((x, y, x + rng.integers(-60, 60), y + rng.integers(-60, 60)), fill=(240, 240, 240), width=3)
         f = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
         im.save(f.name)
         return f.name
@@ -448,7 +459,8 @@ def test_condition_from_photos():
         assert vision.condition_from_wear(vision.back_wear(worn))[0] == "LP"
         c, _, warn = vision.condition_from_wear(vision.back_wear(worse))
         assert c == "LP" and "may be MP" in warn                    # never MP by itself
-        assert not vision.looks_sealed(vision.wrapper_score(clean)) and vision.looks_sealed(vision.wrapper_score(wrapped))
+        assert not vision.looks_sealed(vision.back_border(clean)) and vision.looks_sealed(vision.back_border(wrapped))
+        assert not vision.looks_sealed(vision.back_border(worse))           # whitening stays at the edge
     finally:
         for f in (clean, worn, worse, wrapped):
             os.unlink(f)
@@ -815,7 +827,7 @@ def test_scan_helpers():
     assert [[h[0] for h in g] for g in deals.by_card(hits)] == [["i1", "i3"], ["i2"], ["i4"]]   # one lookup per card
     take = deals.allowance(2)
     assert [take(), take(), take(), take()] == [True, True, False, False]
-    assert deals.pace(3000) == (True, 60) and deals.pace(800) == (True, 180) and deals.pace(0) == (False, 180)
+    assert deals.pace(3000) == (True, 60) and deals.pace(1500) == (True, 180) and deals.pace(800) == (False, 180)
 
 
 def test_searched_value():

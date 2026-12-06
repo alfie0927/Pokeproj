@@ -35,6 +35,10 @@ def page():
                                              int(db.setting("browse_budget")), 100,
                                              help="eBay's free limit is 5,000/day. The daily refresh, deal scanner "
                                                   "and 6-hourly checks stop at this number."),
+            "search_listing_only": c3.toggle("Use eBay searches only for listing", bool(db.setting("search_listing_only")),
+                                             help="On: the deal scanner, auction checks, 6-hourly checks and the "
+                                                  "daily refresh make no eBay searches, so the whole allowance prices "
+                                                  "the cards you list (about 10 searches a card)."),
             "postcode": c3.text_input("Item location postcode", db.setting("postcode")),
             "best_offer": c2.toggle("Best Offer on new listings", bool(db.setting("best_offer")),
                                     help="eBay answers offers for you using the two figures below. Applies to cards "

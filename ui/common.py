@@ -6,7 +6,7 @@ import os
 
 import streamlit as st
 
-from core import ebay, vision
+from core import ebay, listing, vision
 
 CSS = """<style>
 @import url('https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600;700&family=Nunito:wght@400;600;700;800&display=swap');
@@ -193,14 +193,9 @@ def big_image(url):
     return url.replace("s-l225", "s-l500") if url else url
 
 
-@st.cache_data(max_entries=500, show_spinner=False)
-def thumb(path, mtime, edge=480):
-    from PIL import Image, ImageOps
-    im = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
-    im.thumbnail((edge, edge))
-    buf = io.BytesIO()
-    im.save(buf, "JPEG", quality=80)
-    return buf.getvalue()
+@st.cache_data(max_entries=4000, show_spinner=False)   # 500 was fewer than one List page needs: every rerun
+def thumb(path, mtime, edge=480):                       # evicted and re-decoded all of them (43 s with 135 drafts)
+    return listing.thumb(path, edge, mtime)
 
 
 def photo(path, edge=480):

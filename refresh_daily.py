@@ -43,7 +43,8 @@ def main():
     before = prices.calls_today()
     budget = db.setting("browse_budget")
     print(f"{len(plan)} followed cards due; Browse calls used today {before}/{budget}", file=sys.stderr)
-    totals = prices.refresh_followed(plan, max_calls=int(0.4 * budget))   # leaves the rest for the deal scanner
+    listing_only = db.setting("search_listing_only")   # eBay searches kept for pricing the cards you list
+    totals = {"cards": 0, "stopped": False} if listing_only else         prices.refresh_followed(plan, max_calls=int(0.4 * budget))   # leaves the rest for the deal scanner
     _, totals["condition_cards"] = prices.refresh_condition_mults()      # LP/MP/HP prices vs NM, from listings
     if os.environ.get("EBAY_REFRESH_TOKEN"):
         try:
@@ -72,8 +73,11 @@ def main():
     print(f"cards refreshed {totals.pop('cards')}/{len(plan)}"
           + (" (stopped at this job's share of the Browse budget; the rest go first tomorrow)" if totals.pop("stopped") else "")
           + f"; listings checked -> {totals or 'nothing to check yet'}; calls used {prices.calls_today() - before}")
-    n = ev.refresh_all(progress=lambda i, n, name: print(f"sealed {i}/{n} {name}", file=sys.stderr))
-    print(f"sealed products refreshed for {n} set(s)")
+    if listing_only:
+        print("eBay searches kept for listing (Settings): followed cards and sealed products not refreshed", file=sys.stderr)
+    else:
+        n = ev.refresh_all(progress=lambda i, n, name: print(f"sealed {i}/{n} {name}", file=sys.stderr))
+        print(f"sealed products refreshed for {n} set(s)")
     db.set_setting("last_refresh", datetime.now(timezone.utc).isoformat())
 
 

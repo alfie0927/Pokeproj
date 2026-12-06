@@ -795,97 +795,70 @@ def _ocr(front_path, back_path, quick=False):
         return apply_label(res, lab)
     if not quick and not res.graded and isinstance(back_path, (str, os.PathLike)):
         try:
-            res.sealed = looks_sealed(wrapper_score(back_path))
+            m = back_border(back_path)
         except Exception:
-            pass
+            m = None
+        res.sealed = looks_sealed(m)
         if res.sealed:   # in its wrapper: glare on the plastic would read as whitening, and it's unplayed anyway
-            res.condition, res.condition_check = "NM", ("Looks sealed in its plastic wrapper (creases and glare "
-                                                        "round the card): untick Sealed if it isn't")
+            res.condition, res.condition_check = "NM", ("Looks sealed in its plastic wrapper (glare across the "
+                                                        "back's border): untick Sealed if it isn't")
             return res
-        try:
-            score = back_wear(back_path)
-        except Exception:
-            score = None
-        res.condition, note, res.condition_check = condition_from_wear(score)
+        res.condition, note, res.condition_check = condition_from_wear(m and m["edge"])
         res.condition_notes = [note] if note else []
     return res
 
 
-# Whitening on the back's blue border: share of the outer 1.2 % ring (of the card's width) that is pale. Set on your
-# own scans/photos (2026-12-06): clean 0.00-0.02, a few specks 0.03-0.05, a white line round the corners 0.08+.
-WEAR_LP, WEAR_MP = 0.055, 0.15
+# Measured on the back's blue border, found from the border itself (any background, tight scans too):
+# - whitening: share of the outer 1.2 % ring (of the card's width) that is pale. Your own photos (2026-12-06):
+#   clean 0.00-0.02, a few specks 0.03-0.05, a white line round the corners 0.08+.
+# - wrapper glare: pale streaks 1.5-3.5 % in, where a bare border is solid blue (whitening never reaches that far):
+#   bare English backs 0.005 at most (311 photos), your two sealed promos 0.06 and 0.13.
+WEAR_LP, WEAR_MP, SEALED_GLARE = 0.055, 0.15, 0.03
 
 
-def back_wear(path):
-    """Pure-ish (reads the photo). Whitening score of a card back photo, or None when it can't be judged: not a
-    back's blue border (a front, a slab), or the card runs off the photo's edge."""
+def back_border(path):
+    """{'edge': whitening, 'glare': wrapper glare} for a card back photo, or None when it can't be judged: no blue
+    English back border (a front, a slab, a Japanese gold-bordered back)."""
     import cv2
     import numpy as np
     im = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
     im.thumbnail((1600, 1600))
     a = np.asarray(im)
     h, w = a.shape[:2]
-    m = max(3, int(min(h, w) * 0.01))
-    frame = np.concatenate([a[:m].reshape(-1, 3), a[-m:].reshape(-1, 3), a[:, :m].reshape(-1, 3),
-                            a[:, -m:].reshape(-1, 3)]).astype(int)
-    mask = ((np.abs(a.astype(int) - np.median(frame, 0)).sum(2) > 60) * 255).astype(np.uint8)   # not background
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-    cs, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-    if not cs:
-        return None
-    c = cv2.convexHull(max(cs, key=cv2.contourArea))
-    rw, rh = cv2.minAreaRect(c)[1]
-    if cv2.contourArea(c) < 0.2 * h * w or not 0.6 < min(rw, rh) / max(rw, rh) < 0.8:
-        return None
-    pts = c.reshape(-1, 2)
-    if ((pts[:, 0] < 4) | (pts[:, 0] > w - 5) | (pts[:, 1] < 4) | (pts[:, 1] > h - 5)).any():
-        return None                                  # card cut off by the photo's edge
-    card = np.zeros((h, w), np.uint8)
-    cv2.drawContours(card, [c], -1, 255, -1)
-    dist = cv2.distanceTransform(card, cv2.DIST_L2, 5) / min(rw, rh)
     hsv = cv2.cvtColor(a, cv2.COLOR_RGB2HSV)
     blue = (hsv[..., 0] >= 100) & (hsv[..., 0] <= 135) & (hsv[..., 1] > 80)
-    if blue[(dist >= 0.015) & (dist < 0.035)].mean() < 0.6:
-        return None                                  # no blue back border here
     pale = (hsv[..., 1] < 80) & (hsv[..., 2] > 140)
-    return round(float(pale[(card > 0) & (dist < 0.012)].mean()), 4)
-
-
-def wrapper_score(path):
-    """(crinkle edges, shine) just outside a card back compared with the background further out, or None when no
-    English back is found or the photo is cropped tight. A promo sealed in its plastic shows creases and glare round
-    the card; your bare cards score ~0 (max 0.006 over 138 photos, 2026-12-06)."""
-    import cv2
-    import numpy as np
-    im = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
-    im.thumbnail((1600, 1600))
-    a = np.asarray(im)
-    h, w = a.shape[:2]
-    hsv = cv2.cvtColor(a, cv2.COLOR_RGB2HSV)
-    blue = (((hsv[..., 0] >= 100) & (hsv[..., 0] <= 135) & (hsv[..., 1] > 80)) * 255).astype(np.uint8)
-    cs, _ = cv2.findContours(cv2.morphologyEx(blue, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8)),
-                             cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    closed = cv2.morphologyEx((blue * 255).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((25, 25), np.uint8))
+    cs, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not cs:
         return None
     rect = cv2.minAreaRect(max(cs, key=cv2.contourArea))
-    bw, bh = rect[1]
-    if bw * bh < 0.08 * h * w or not 0.6 < min(bw, bh) / max(bw, bh) < 0.8:
+    rw, rh = rect[1]
+    if rw * rh < 0.08 * h * w or not 0.6 < min(rw, rh) / max(rw, rh) < 0.8:
         return None
     card = np.zeros((h, w), np.uint8)
     cv2.fillPoly(card, [np.int32(cv2.boxPoints(rect))], 255)
-    grow = lambda f: cv2.dilate(card, np.ones((max(3, int(min(bw, bh) * f)),) * 2, np.uint8)) > 0
-    d1, d2, d3, d4 = (grow(f) for f in (0.03, 0.12, 0.18, 0.30))
-    ring, far = d2 & ~d1, d4 & ~d3
-    if ring.sum() < 1000 or far.sum() < 1000:
-        return None
-    edge = cv2.Canny(cv2.GaussianBlur(cv2.cvtColor(a, cv2.COLOR_RGB2GRAY), (3, 3), 0), 60, 160) > 0
-    shine = (hsv[..., 2] > 200) & (hsv[..., 1] < 60)
-    return float(edge[ring].mean() - edge[far].mean()), float(shine[ring].mean() - shine[far].mean())
+    card[:2] = card[-2:] = 0
+    card[:, :2] = card[:, -2:] = 0
+    dist = cv2.distanceTransform(card, cv2.DIST_L2, 5) / min(rw, rh)
+    edge, mid = (card > 0) & (dist < 0.012), (dist >= 0.015) & (dist < 0.035)
+    if blue[mid].mean() + pale[mid].mean() < 0.8:
+        return None                                  # no blue back border here
+    out = (cv2.dilate(card, np.ones((max(3, int(min(rw, rh) * 0.05)),) * 2, np.uint8)) > 0) & (card == 0)
+    gold = (hsv[..., 0] >= 12) & (hsv[..., 0] <= 40) & (hsv[..., 1] > 80)
+    if out.any() and gold[out].mean() > 0.2:
+        return None                                  # Japanese back: its gold border lies outside the blue
+    return {"edge": round(float(pale[edge].mean()), 4), "glare": round(float(pale[mid].mean()), 4)}
 
 
-def looks_sealed(score):
-    """Pure. ponytail: thresholds set only against bare cards (none trip them); tune on your own sealed photos."""
-    return bool(score) and (score[0] > 0.02 or score[1] > 0.03)
+def back_wear(path):
+    m = back_border(path)
+    return m and m["edge"]
+
+
+def looks_sealed(m):
+    """Pure. m: back_border(). Glare streaks across the blue border: still in its plastic wrapper."""
+    return bool(m) and m["glare"] > SEALED_GLARE
 
 
 def condition_from_wear(score):
@@ -1041,8 +1014,9 @@ def digit_siblings(card, pick, lang, name):
               and one_char_off(b.get("localId") or "", local) and size(b["id"].rsplit("-", 1)[0]) == mine]
     if not briefs:
         return [pick]
-    sibs = catalog._cards(lang, briefs, limit=10)
-    return art_pick(card, [pick] + sibs) if sibs else [pick]
+    sibs = [s for s in catalog._cards(lang, briefs, limit=10) if s.get("image")]
+    # no catalogue picture to compare (new Japanese sets): the number as read stands
+    return art_pick(card, [pick] + sibs) if sibs and pick.get("image") else [pick]
 
 
 def _resolve(card, straight, quick=False):
@@ -1152,7 +1126,8 @@ def _resolve(card, straight, quick=False):
         + ([k for k in ("grade", "cert_number") if not p[k.split("_")[0]]] if p["graded"] else [])
     return OcrRead(
         pair_ok=True, language=lang, name_en=(catalog.english_name(lang, c) if c else None) or p["name"] or "Unknown",
-        name_printed=p["name"] or "", number=number, set_code=p["set_codes"][0] if p["set_codes"] else None,
+        name_printed=p["name"] or "", number=number,
+        set_code=(c["set"]["id"] if c and lang == "ja" else None) or (p["set_codes"][0] if p["set_codes"] else None),
         set_name_en=None, variant="normal", graded=p["graded"], grader=p["grader"], grade=p["grade"],
         cert_number=p["cert"], condition=None if p["graded"] else "NM", condition_notes=[],
         condition_summary=GENERIC_SUMMARY, uncertain_fields=unsure, candidate_ids=[x["id"] for x in cands],

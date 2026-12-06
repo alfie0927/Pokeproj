@@ -238,7 +238,14 @@ def review():
     b3.caption("Edit condition, price or title right in the table and tick Accept: each change is kept as soon as "
                "you click off it. A price you type is exactly what goes on eBay; changing only the condition "
                "re-prices automatically.")
-    for r, d in zip(rows, data):
+    per = 20   # the browser drew every draft's photos and fields at once: 135 drafts made each click lag
+    shown = list(zip(rows, data))
+    if len(shown) > per:
+        n, starts = len(shown), list(range(0, len(shown), per))
+        s0 = st.selectbox("Details for drafts", starts, key="dd_page",
+                          format_func=lambda s: f"{s + 1}–{min(s + per, n)} of {n}")
+        shown = shown[s0:s0 + per]
+    for r, d in shown:
         draft_details(r, d)
     post_bar()
 

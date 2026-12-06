@@ -98,6 +98,7 @@ DEFAULTS = {
     "deal_pct_modern": 70,        # Deal finder: modern (XY onwards) listings at or under this % of market
     "deal_pct_vintage": 50,       # ...vintage/older (WotC, EX, DP, BW) at or under this %
     "deal_auto": True,            # scan continuously in the background while the app runs
+    "search_listing_only": True,  # eBay searches only for pricing the cards you list: no scanner, sweep or daily refresh
     "deal_ocr": True,             # OCR listing photos when the title has no card number
     "deal_min_market": 5.0,       # ...and only cards worth at least this much (skips £2 commons)
     "buy_pct": 80.0,               # you buy at this % of market (cost basis when Inventory has no cost)

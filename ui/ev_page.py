@@ -184,7 +184,8 @@ def price_chart(series, t7=None, t30=None):
         return
     st.markdown("**UK price over time** " + (pct_chip("7d", t7) if t7 is not None or t30 is not None else "")
                 + (pct_chip("30d", t30) if t30 is not None else ""), unsafe_allow_html=True)
-    df = pd.DataFrame({k: dict(v) for k, v in pts.items()}).sort_index()
+    # a ':' in a name ('… : The Dominance of God Booster Box') reads as a Vega-Lite type and crashed the chart
+    df = pd.DataFrame({k.replace(":", "꞉"): dict(v) for k, v in pts.items()}).sort_index()
     df.index = pd.to_datetime(df.index)
     st.line_chart(df, height=220, y_label="£ (daily median of UK listings)")
 

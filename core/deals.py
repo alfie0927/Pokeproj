@@ -373,11 +373,14 @@ def scan(ocr=True, ocr_budget=8, refresh_budget=None, progress=None, max_items=2
 _worker = None
 
 
+LISTING_RESERVE = 1000   # Browse calls the scanners never touch: pricing the cards you list (~10 each) comes first
+
+
 def pace(budget_left, interval=60):
     """Pure. (scan now?, seconds between pass starts) from today's remaining Browse calls: every `interval` s with
-    room to spare, every 3 min when under 1,000 are left, and no scanning at all once the allowance is gone
-    (eBay refuses calls past its daily limit; it resets overnight)."""
-    return budget_left > 0, (interval if budget_left > 1000 else 180)
+    room to spare, every 3 min when under 2,000 are left, and no scanning once only the listing reserve is left
+    (eBay refuses calls past its daily limit; it resets at 08:00 UK)."""
+    return budget_left > LISTING_RESERVE, (interval if budget_left > 2 * LISTING_RESERVE else 180)
 
 
 def start_background(interval=60):
@@ -393,17 +396,23 @@ def start_background(interval=60):
             t0, every = time.time(), interval
             try:
                 go, every = pace(prices.budget_left(), interval)
-                if db.setting("deal_auto") and go:
+                if db.setting("search_listing_only"):
+                    db.set_setting("last_deal_error", "paused: eBay searches are kept for listing (Settings)")
+                elif db.setting("deal_auto") and go:
                     scan(ocr=bool(db.setting("deal_ocr")))
                     db.set_setting("last_deal_error", "")
                 elif not go:
-                    db.set_setting("last_deal_error", "paused: today's eBay call allowance is used up (resumes 08:00 UK time)")
+                    db.set_setting("last_deal_error", "paused: what's left of today's eBay searches is kept for "
+                                                        "listing (resumes 08:00 UK time)")
             except Exception as e:
                 db.set_setting("last_deal_error", f"{datetime.now(timezone.utc).isoformat(timespec='seconds')} {e}"[:300])
             time.sleep(max(10, every - (time.time() - t0)))
 
     def slow_loop():   # own thread: auction passes and the 6-hourly re-check must never hold up new-listing scans
         while True:
+            if db.setting("search_listing_only"):   # eBay searches kept for pricing the cards you list
+                time.sleep(600)
+                continue
             if db.setting("deal_auto"):
                 try:
                     scan_auctions()
@@ -446,7 +455,7 @@ def scan_auctions(pages=2):
         if isinstance(hit, tuple) and cond and hit[0].get("rarity") not in BULK:
             bid = float((it.get("currentBidPrice") or it.get("price") or {}).get("value") or 0)
             todo.append(({**it, "price": {"value": bid}}, hit[0], hit[1], cond))   # auctions carry no 'price'
-    for it, card, lang, cond, judged in judge_all(todo, lambda: prices.budget_left() > 1000):
+    for it, card, lang, cond, judged in judge_all(todo, lambda: prices.budget_left() > LISTING_RESERVE):
         try:
             if isinstance(judged, Exception):
                 raise judged
