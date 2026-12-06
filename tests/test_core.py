@@ -465,6 +465,10 @@ def test_condition_from_photos():
         for f in (clean, worn, worse, wrapped):
             os.unlink(f)
     assert vision.condition_from_wear(None)[0] == "NM" and "check" in vision.condition_from_wear(None)[2].lower()
+    # nicks and flecks along the border's sides (a scanned Ditto with almost no white area): LP, never MP by itself
+    assert vision.condition_from_wear(0.0, 1.0)[0] == "NM" and vision.condition_from_wear(0.0, 4.0)[0] == "LP"
+    c, _, warn = vision.condition_from_wear(0.0, 13.0)
+    assert c == "LP" and "may be MP" in warn
     # a condition change carries into the title (and an LP note back to NM is dropped)
     read = vision.OcrRead(pair_ok=True, language="en", name_en="Mew", name_printed="Mew", number="53/108",
                           set_code=None, set_name_en=None, variant="normal", graded=False, grader=None, grade=None,
