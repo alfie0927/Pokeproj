@@ -342,6 +342,7 @@ def save_new(front, back):
 
 
 def save(draft_id, d, status):
+    d["v"] = d.get("v", 0) + 1   # a new version: the List page draws this draft's fields afresh
     db.run("UPDATE drafts SET data_json=?, status=? WHERE id=?", (json.dumps(d), status, draft_id))
 
 

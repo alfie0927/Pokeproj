@@ -803,7 +803,7 @@ def _ocr(front_path, back_path, quick=False):
             res.condition, res.condition_check = "NM", ("Looks sealed in its plastic wrapper (glare across the "
                                                         "back's border): untick Sealed if it isn't")
             return res
-        res.condition, note, res.condition_check = condition_from_wear(m and m["edge"], m and m.get("specks"))
+        res.condition, note, res.condition_check = condition_from_wear(m and m["edge"], m and m.get("chips"))
         res.condition_notes = [note] if note else []
     return res
 
@@ -813,15 +813,17 @@ def _ocr(front_path, back_path, quick=False):
 #   clean 0.00-0.02, a few specks 0.03-0.05, a white line round the corners 0.08+.
 # - wrapper glare: pale streaks 1.5-3.5 % in, where a bare border is solid blue (whitening never reaches that far):
 #   bare English backs 0.005 at most (311 photos), your two sealed promos 0.06 and 0.13.
-# - specks: separate pale nicks and flecks on the blue border, per card-width of edge, on the second-cleanest
-#   side (one or two sides lit by the scanner or the phone's light don't count; long thin pale runs, the lit cut
-#   edge, are dropped). Clean 0-0.7, a worn Ditto 10, light wear 3.6-5.7. Needs the card 600+ px wide.
-WEAR_LP, WEAR_MP, SEALED_GLARE = 0.055, 0.15, 0.03
-SPECKS_LP, SPECKS_MP = 3.5, 12
+# - chips: area of near-white chips and nicks (saturation < 70, brightness > 170) on the blue border from 0.2 % in,
+#   in thousandths of the card's width squared. A scanner or phone light only makes the cut edge pale blue-grey,
+#   never this white. Your calls (2026-12-06): all 16 NM cards 0-6, LP cards 13-100 (a nicked Ditto 13, a chipped
+#   Cleffa 100), worn 2,000+. Needs the card 600+ px wide.
+# - a wrapper (glare 0.02 on a sealed Mewtwo; bare backs never above 0.005) is checked first.
+WEAR_LP, WEAR_MP, SEALED_GLARE = 0.055, 0.15, 0.015
+CHIPS_LP, CHIPS_MP = 10, 600
 
 
 def back_border(path):
-    """{'edge': whitening, 'glare': wrapper glare, 'specks': nicks per side or None} for a card back photo, or None
+    """{'edge': whitening, 'glare': wrapper glare, 'chips': near-white chip area or None} for a card back photo, or None
     when it can't be judged: no blue English back border (a front, a slab, a Japanese gold-bordered back)."""
     import cv2
     import numpy as np
@@ -853,35 +855,19 @@ def back_border(path):
     if out.any() and gold[out].mean() > 0.2:
         return None                                  # Japanese back: its gold border lies outside the blue
     return {"edge": round(float(pale[edge].mean()), 4), "glare": round(float(pale[mid].mean()), 4),
-            "specks": _specks(hsv, blue, card, dist, cv2.boxPoints(rect), min(rw, rh))}
+            "chips": _chips(hsv, card, dist, min(rw, rh))}
 
 
-def _specks(hsv, blue, card, dist, box, width):
-    """Pale nicks per card-width of edge on the second-cleanest side of the blue border; None if too small."""
+def _chips(hsv, card, dist, width):
+    """Area of near-white chips on the blue border (thousandths of the card's width, squared); None if too small."""
     import cv2
     import numpy as np
     if width < 600:
         return None
-    band = (card > 0) & (dist < 0.04)
-    mS, mV = np.median(hsv[..., 1][band & blue]), np.median(hsv[..., 2][band & blue])
-    light = (band & (hsv[..., 1] < mS * 0.6) & (hsv[..., 2] > mV * 0.9)).astype(np.uint8)
-    n, _, st, cen = cv2.connectedComponentsWithStats(light, connectivity=8)
-    unit = width / 1000                                    # sizes in thousandths of the card's width
-    area = st[:, cv2.CC_STAT_AREA]
-    length = np.maximum(st[:, cv2.CC_STAT_WIDTH], st[:, cv2.CC_STAT_HEIGHT]) / unit
-    keep = [i for i in range(1, n) if area[i] >= max(3, 4 * unit ** 2)
-            and not (length[i] > 25 and area[i] / unit ** 2 / length[i] < 3)]   # lit cut edge: long and thin
-    box = np.float32(box)
-    segs = [(box[i], box[(i + 1) % 4]) for i in range(4)]
-
-    def side(p):
-        return int(np.argmin([np.linalg.norm((p - a) - np.clip((p - a) @ (b - a) / ((b - a) @ (b - a)), 0, 1) * (b - a))
-                              for a, b in segs]))
-    cnt = [0] * 4
-    for i in keep:
-        cnt[side(cen[i])] += 1
-    per = sorted(c / (np.linalg.norm(b - a) / unit / 1000) for c, (a, b) in zip(cnt, segs))
-    return round(float(per[1]), 1)
+    white = ((card > 0) & (dist >= 0.002) & (dist < 0.04) & (hsv[..., 1] < 70) & (hsv[..., 2] > 170)).astype(np.uint8)
+    _, _, st, _ = cv2.connectedComponentsWithStats(white, connectivity=8)
+    area = st[1:, cv2.CC_STAT_AREA] / (width / 1000) ** 2
+    return round(float(area[area >= 4].sum()), 1)
 
 
 def back_wear(path):
@@ -894,15 +880,15 @@ def looks_sealed(m):
     return bool(m) and m["glare"] > SEALED_GLARE
 
 
-def condition_from_wear(score, specks=None):
+def condition_from_wear(score, chips=None):
     """Pure. (condition, note for buyers or None, warning for you or None) from back_wear() and back_border()'s
-    specks: NM or LP only. Creases and black marks aren't measured, and a false MP would undersell the card: MP / HP
+    chips: NM or LP only. Creases and black marks aren't measured, and a false MP would undersell the card: MP / HP
     are yours to set."""
     if score is None:
         return "NM", None, "Condition not checked: the back photo couldn't be judged. Check it's NM"
-    if specks is not None and specks >= SPECKS_LP and score < WEAR_MP:
+    if chips is not None and chips >= CHIPS_LP and score < WEAR_MP:
         return "LP", "Light whitening and nicks on the back edges",             ("Condition LP from nicks and flecks on the back's border: check the photos"
-             + (", it may be MP" if specks >= SPECKS_MP else ""))
+             + (", it may be MP" if chips >= CHIPS_MP else ""))
     if score >= WEAR_MP:   # never MP by itself: a scan with junk on one edge scores this high, and MP is ~25 % off
         return "LP", "Whitening on the back edges and corners", \
             f"Heavy whitening on the back ({score:.0%} of the edge): set to LP, check the photos, it may be MP"

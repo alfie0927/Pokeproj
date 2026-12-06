@@ -431,6 +431,15 @@ def test_japanese_sets_and_counterparts():
     assert catalog._print_id(jp) != catalog._print_id({**en, "hp": 220})
 
 
+def test_lazy_session_state():
+    from streamlit.runtime.state.session_state import SessionState
+    from ui import common  # noqa: F401  (patches filtered_state)
+    s = SessionState()
+    s["price"] = 5.0
+    v = s.filtered_state
+    assert "price" in v and v["price"] == 5.0 and "title" not in v and dict(v) == {"price": 5.0}
+
+
 def test_condition_from_photos():
     import tempfile, os, numpy as np
     from PIL import Image, ImageDraw
@@ -466,8 +475,8 @@ def test_condition_from_photos():
             os.unlink(f)
     assert vision.condition_from_wear(None)[0] == "NM" and "check" in vision.condition_from_wear(None)[2].lower()
     # nicks and flecks along the border's sides (a scanned Ditto with almost no white area): LP, never MP by itself
-    assert vision.condition_from_wear(0.0, 1.0)[0] == "NM" and vision.condition_from_wear(0.0, 4.0)[0] == "LP"
-    c, _, warn = vision.condition_from_wear(0.0, 13.0)
+    assert vision.condition_from_wear(0.0, 6.0)[0] == "NM" and vision.condition_from_wear(0.0, 13.0)[0] == "LP"
+    c, _, warn = vision.condition_from_wear(0.0, 700.0)
     assert c == "LP" and "may be MP" in warn
     # a condition change carries into the title (and an LP note back to NM is dropped)
     read = vision.OcrRead(pair_ok=True, language="en", name_en="Mew", name_printed="Mew", number="53/108",

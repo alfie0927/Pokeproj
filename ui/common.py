@@ -8,6 +8,53 @@ import streamlit as st
 
 from core import ebay, listing, vision
 
+
+def _lazy_filtered_state():
+    """Streamlit rebuilds a copy of the whole session state for every number, select and text field it draws, only
+    to look up that field's own key: with 135 drafts on one page (~1,000 fields) that was 26 of 32 s a run. Give
+    those lookups a view that reads the one key; anything that iterates still gets the full copy.
+    ponytail: patches Streamlit internals (checked on 1.67); if an upgrade breaks it, delete this function."""
+    from collections.abc import Mapping
+    from streamlit.runtime.state import session_state as ssm
+    from streamlit.runtime.state.common import is_element_id
+    full = ssm.SessionState.filtered_state.fget
+    if getattr(full, "_lazy", False):
+        return
+
+    class View(Mapping):
+        def __init__(self, state):
+            self._state, self._full = state, None
+
+        def _all(self):
+            if self._full is None:
+                self._full = full(self._state)
+            return self._full
+
+        def __getitem__(self, key):
+            if not isinstance(key, str) or is_element_id(key) or ssm._is_internal_key(key):
+                return self._all()[key]
+            return self._state[key]          # the same value the full copy holds for a user key
+
+        def __contains__(self, key):
+            try:
+                self[key]
+                return True
+            except KeyError:
+                return False
+
+        def __iter__(self):
+            return iter(self._all())
+
+        def __len__(self):
+            return len(self._all())
+
+    prop = property(lambda self: View(self))
+    prop.fget._lazy = True
+    ssm.SessionState.filtered_state = prop
+
+
+_lazy_filtered_state()
+
 CSS = """<style>
 @import url('https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600;700&family=Nunito:wght@400;600;700;800&display=swap');
 /* Card-world palette: card-back blue, card-border yellow, ball red, energy colours for states */

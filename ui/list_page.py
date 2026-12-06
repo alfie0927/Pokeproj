@@ -246,14 +246,7 @@ def review():
     b3.caption("Edit condition, price or title right in the table and tick Accept: each change is kept as soon as "
                "you click off it. A price you type is exactly what goes on eBay; changing only the condition "
                "re-prices automatically.")
-    per = 10   # the browser drew every draft's photos and fields at once: 135 drafts made each click lag
-    shown = list(zip(rows, data))
-    if len(shown) > per:
-        n, starts = len(shown), list(range(0, len(shown), per))
-        s0 = st.selectbox("Details for drafts", starts, key="dd_page",
-                          format_func=lambda s: f"{s + 1}–{min(s + per, n)} of {n}")
-        shown = shown[s0:s0 + per]
-    for r, d in shown:
+    for r, d in zip(rows, data):   # all on one page; each draft's box redraws on its own when you edit it
         draft_details(r, d)
     post_bar()
 
@@ -292,8 +285,15 @@ def ready_to_post():
                                   "(status='failed' AND data_json NOT IN ('', '{}'))")]
 
 
+@st.fragment
 def draft_details(r, d):
+    if st.session_state.pop("dd_full_rerun", False):   # the table above holds an older edit of a draft just saved
+        st.rerun()
     did = r["id"]
+    row = db.q("SELECT * FROM drafts WHERE id=?", (did,))   # this box redraws on its own: always the saved draft
+    if not row or row[0]["status"] not in ("draft", "accepted", "failed") or row[0]["data_json"] in ("", "{}"):
+        return
+    r, d = row[0], json.loads(row[0]["data_json"])
     kind = STATUS_KIND.get(r["status"], "accent")
     checks = [w.replace("photo pairing (not checked by OCR), ", "").replace("photo pairing (not checked by OCR)", "")
               for w in d.get("warnings", []) + d.get("errors", [])]
@@ -315,34 +315,36 @@ def draft_details(r, d):
         slug = re.sub(r"[^a-z0-9]+", "-", f"{d['name']} {d['number']}".lower()).strip("-")   # charizard-ex-183-165
         info.markdown(f"[Open on pokepulse](https://pokepulse.io/cards/{slug})" + (
             f" · [Cheapest same-condition listing]({d['lowest']['url']}) · {money(d['lowest']['total'])}" if d.get("lowest") else ""))
-        k = lambda f: f"dd{did}_{f}"            # every field saves itself as soon as you leave it
-        on = dict(on_change=details_changed, args=(did,))
+        # every field saves itself, and only itself, as soon as you leave it. The names change with each save of
+        # the draft (from the table too), so a value your browser still holds from before is never saved back
+        k = lambda f: f"dd{did}_{d.get('v', 0)}_{f}"
+        on = lambda f: dict(on_change=details_changed, args=(did, False, None, k(f), f))
         f1, f2, f3 = info.columns(3)
         cands = d.get("candidates") or []
         if len(cands) > 1:
             opts = [None] + cands
             f1.selectbox("Catalog card", opts, index=opts.index(d.get("card_id")) if d.get("card_id") in cands else 0,
                          format_func=lambda i: "— pick the card —" if i is None else card_label(d["language"], i),
-                         key=k("card"), **on)
-        f1.checkbox("Graded slab", d["graded"], key=k("graded"), **on)
-        f1.checkbox("Pokémon Center stamp", bool(d.get("stamp")), key=k("stamp"), **on,
+                         key=k("card"), **on("card"))
+        f1.checkbox("Graded slab", d["graded"], key=k("graded"), **on("graded"))
+        f1.checkbox("Pokémon Center stamp", bool(d.get("stamp")), key=k("stamp"), **on("stamp"),
                     help="Stamped copy: priced only against other stamped listings, and the title says so")
-        f1.checkbox("Sealed promo (in its wrapper)", bool(d.get("sealed")), key=k("sealed"), **on,
+        f1.checkbox("Sealed promo (in its wrapper)", bool(d.get("sealed")), key=k("sealed"), **on("sealed"),
                     help="Still in its plastic: priced only against other sealed listings, the title says Sealed, "
                          "and the condition stays NM")
-        f2.selectbox("Grader", list(ebay.GRADER_IDS), key=k("grader"), **on,
+        f2.selectbox("Grader", list(ebay.GRADER_IDS), key=k("grader"), **on("grader"),
                      index=list(ebay.GRADER_IDS).index(d["grader"]) if d["grader"] in ebay.GRADER_IDS else 0)
-        f2.selectbox("Grade", list(ebay.GRADE_IDS), key=k("grade"), **on,
+        f2.selectbox("Grade", list(ebay.GRADE_IDS), key=k("grade"), **on("grade"),
                      index=list(ebay.GRADE_IDS).index(str(d["grade"])) if str(d["grade"]) in ebay.GRADE_IDS else 0)
-        f3.text_input("Cert number", d.get("cert_number") or "", key=k("cert"), **on)
-        f3.selectbox("Raw condition", CONDITIONS, index=CONDITIONS.index(d["condition"] or "NM"), key=k("cond"), **on)
+        f3.text_input("Cert number", d.get("cert_number") or "", key=k("cert"), **on("cert"))
+        f3.selectbox("Raw condition", CONDITIONS, index=CONDITIONS.index(d["condition"] or "NM"), key=k("cond"), **on("cond"))
         p1, p2 = info.columns(2)
         p1.number_input("Market £ (your own figure, e.g. from pokepulse; 0 = eBay solds)",
-                        0.0, 100000.0, float(d.get("own_market") or 0.0), 0.5, key=k("own"), **on)
+                        0.0, 100000.0, float(d.get("own_market") or 0.0), 0.5, key=k("own"), **on("own"))
         p2.number_input(f"Price £ (item; buyer also pays £{ebay.postage_for(d.get('price'))[1]:.2f} postage)",
-                        0.0, 100000.0, float(d.get("price") or 0.0), 0.5, key=k("price"), **on)
-        info.text_input("Title", d["title"], max_chars=80, key=k("title"), **on)
-        info.text_area("Description (HTML)", d["description"], height=130, key=k("desc"), **on)
+                        0.0, 100000.0, float(d.get("price") or 0.0), 0.5, key=k("price"), **on("price"))
+        info.text_input("Title", d["title"], max_chars=80, key=k("title"), **on("title"))
+        info.text_area("Description (HTML)", d["description"], height=130, key=k("desc"), **on("desc"))
         s1, s2, s3 = info.columns(3)
         s1.button("Accepted ✓" if r["status"] == "accepted" else "Accept", type="primary", key=k("accept"),
                   disabled=r["status"] == "accepted", on_click=details_changed, args=(did, False, "accepted"))
@@ -353,14 +355,15 @@ def draft_details(r, d):
             st.rerun()
 
 
-def details_changed(did, reprice=False, status=None):
-    """A field in a draft's details was left (or Accept / Re-price pressed): save the whole box at once. A price you
-    type is the price that's posted; a condition, stamp, sealed or card change re-prices unless you typed one."""
+def details_changed(did, reprice=False, status=None, wkey=None, field=None):
+    """One field in a draft's details was left (or Accept / Re-price pressed): save that field. A price you type is
+    the price that's posted; a condition, stamp, sealed or card change also updates the title, description and
+    price (unless you've written your own title, or typed the price)."""
     row = db.q("SELECT * FROM drafts WHERE id=?", (did,))[0]
     d = json.loads(row["data_json"])
     before = grid_view(d)
     ss = st.session_state
-    v = lambda f, default: ss.get(f"dd{did}_{f}", default)
+    v = lambda f, default: ss.get(wkey, default) if f == field else default   # the one field you changed
     card_id = v("card", d.get("card_id"))
     graded, stamp, sealed = v("graded", d["graded"]), v("stamp", bool(d.get("stamp"))), v("sealed", bool(d.get("sealed")))
     grader, grade, cert = v("grader", d["grader"]), v("grade", d["grade"]), v("cert", d.get("cert_number") or "")
@@ -402,6 +405,7 @@ def details_changed(did, reprice=False, status=None):
     row_i = (ss.get("grid_ids") or []).index(did) if did in (ss.get("grid_ids") or []) else None
     if grid_view(d) != before and (row_i in held or str(row_i) in held):
         ss.grid_v = ss.get("grid_v", 0) + 1   # the table holds an older edit of this row: it'd be saved again
+        ss.dd_full_rerun = True               # so the table is drawn again too, not only this box
 
 
 # ---------------------------------------------------------------- 3. post
