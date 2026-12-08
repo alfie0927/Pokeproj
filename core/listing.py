@@ -559,3 +559,31 @@ def post(draft_id):
     d["posted_at"] = datetime.date.today().isoformat()   # stale-listing age (older posts fall back to created_at)
     db.run("UPDATE drafts SET status='posted', listing_id=?, data_json=? WHERE id=?", (listing_id, json.dumps(d), draft_id))
     return listing_id
+
+
+def shop_stats(rows, today=None):
+    """Pure. rows: [(status, created_at, draft dict)] for posted / ended drafts. Totals for the List page tiles:
+    live count and value, sold count, gross (item prices), net (what you kept), the last 30 days, and the average
+    days from listing to sale."""
+    today = today or datetime.date.today()
+    since = (today - datetime.timedelta(days=30)).isoformat()
+    out = {"live": 0, "live_value": 0.0, "sold": 0, "gross": 0.0, "net": 0.0, "sold30": 0, "gross30": 0.0,
+           "net30": 0.0, "days": []}
+    for status, created, d in rows:
+        if status == "posted":
+            out["live"] += 1
+            out["live_value"] += float(d.get("price") or 0)
+        elif d.get("sold_gross") is not None:
+            out["sold"] += 1
+            out["gross"] += float(d["sold_gross"])
+            out["net"] += float(d.get("sold_net") or 0)
+            if (d.get("sold_at") or "") >= since:
+                out["sold30"] += 1
+                out["gross30"] += float(d["sold_gross"])
+                out["net30"] += float(d.get("sold_net") or 0)
+            listed = (d.get("posted_at") or created or "")[:10]
+            if listed and d.get("sold_at"):
+                out["days"].append((datetime.date.fromisoformat(d["sold_at"][:10]) - datetime.date.fromisoformat(listed)).days)
+    days = out.pop("days")
+    out["avg_days"] = round(sum(days) / len(days), 1) if days else None
+    return out

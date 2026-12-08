@@ -1259,6 +1259,37 @@ def test_condition_curve():
         assert prices._cond(100.0, "MP")[0] == round(100 * prices.COND_DEFAULT[100]["MP"], 2)   # fallback
 
 
+def test_shop_stats():
+    import datetime
+    from core import listing
+    rows = [("posted", "2026-12-01", {"price": 10}), ("posted", "2026-12-02", {"price": 5.5}),
+            ("ended", "2026-12-01", {"sold_gross": 19, "sold_net": 17.45, "sold_at": "2026-12-04"}),
+            ("ended", "2026-10-01", {"sold_gross": 8, "sold_net": 7, "sold_at": "2026-10-03"}),
+            ("ended", "2026-12-01", {"price": 3})]                        # ended unsold: not counted
+    s = listing.shop_stats(rows, today=datetime.date(2026, 12, 8))
+    assert (s["live"], s["live_value"], s["sold"], s["gross"], s["net"]) == (2, 15.5, 2, 27.0, 24.45)
+    assert (s["sold30"], s["gross30"], s["avg_days"]) == (1, 19.0, 2.5)
+    assert listing.shop_stats([])["avg_days"] is None
+
+
+def test_offer_groups():
+    import importlib
+    lp = importlib.import_module("ui.list_page")
+    plan = [{"send": True}, {"send": False, "why": "offered 2026-12-05"}, {"send": False, "why": "no watchers"}]
+    ready, waiting, blocked = lp.offer_groups(plan)
+    assert (ready, waiting, blocked) == ([plan[0]], [plan[1]], [plan[2]])
+
+
+def test_scan_split_leaves_photos_alone():
+    import io
+    from PIL import Image
+    from core import scans
+    buf = io.BytesIO(); Image.new("RGB", (1200, 1600), (200, 50, 50)).save(buf, "JPEG")
+    cards, singles, notes = scans.split_uploads([("a.jpg", buf.getvalue()), ("b.jpg", buf.getvalue())])
+    assert (cards, singles, notes) == ([], [0, 1], [])
+    assert scans._natural("IMG_0010.jpg") > scans._natural("IMG_0002.jpg")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

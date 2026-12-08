@@ -9,7 +9,7 @@ import time
 import pandas as pd
 import streamlit as st
 
-from core import catalog, db, ebay, listing, prices, sheet, vision
+from core import catalog, db, ebay, listing, prices, scans, sheet, vision
 from ui.common import (STATUS_KIND, cached_pairs, chip, data_uri, env_pills, esc, header, limits, money, photo, photo_order,
                        section, tiles, upload_thumb)
 
@@ -26,9 +26,17 @@ def page():
            ("Live on eBay", counts.get("posted", 0), "listed by this app"),
            ("eBay allowance", lim["items_left"] if lim and lim.get("items_left") is not None else "—",
             f"listings left · {money(lim.get('value_left'))} value" if lim else "connect eBay in Settings")])
+    s = listing.shop_stats([(r["status"], r["created_at"], json.loads(r["data_json"] or "{}")) for r in
+                            db.q("SELECT status, created_at, data_json FROM drafts WHERE status IN ('posted', 'ended')")])
+    tiles([("Listed value", money(s["live_value"]), f"{s['live']} live listing(s) at their eBay prices"),
+           ("Sold", s["sold"], f"{s['sold30']} in the last 30 days"),
+           ("Revenue", money(s["gross"]), f"{money(s['gross30'])} in the last 30 days (sale prices)"),
+           ("You got", money(s["net"]), f"{money(s['net30'])} in the last 30 days, after fees and posting"),
+           ("Avg time to sell", f"{s['avg_days']:g} days" if s["avg_days"] is not None else "—", "from listing to sale")])
     upload_panel()
     review()
     live_listings()
+    sold_section()
 
 
 # ---------------------------------------------------------------- 1. upload
@@ -58,8 +66,10 @@ def upload_panel():
                 st.rerun()
         st.caption(f"From your phone (same Wi-Fi): open **http://{lan_ip()}:8501** and upload there. Pick the photos "
                    "in the order you took them (front, back, front, back…).")
-        files = st.file_uploader("Front and back of each card, any order — backs are recognised automatically",
-                                 type=["jpg", "jpeg", "png", "webp", "heic", "heif"], accept_multiple_files=True,
+        files = st.file_uploader("Front and back of each card, any order (backs are recognised automatically), or "
+                                 "scanner pages of cards: a page of fronts, then the page of their backs (PDF or images)",
+                                 type=["jpg", "jpeg", "png", "webp", "heic", "heif", "pdf", "tif", "tiff"],
+                                 accept_multiple_files=True,
                                  key=f"up{st.session_state.up_n}")
         c1, c2 = st.columns([3, 1])
         strategies = {"lowest": "X% below cheapest same-condition listing (sells fastest)",
@@ -74,19 +84,28 @@ def upload_panel():
                                     "row on the Pokemon tab when posted (card name in A, listing price in C), even "
                                     "if the card's already in the sheet. Change it per card in the Sheet column below.")
         files = files or []
+        scan_pairs, files, scan_notes = _scan_split(files)   # scanner pages -> one front + back per card
+        if scan_pairs:
+            st.success(f"Cut {len(scan_pairs)} card(s) out of your scans, each back matched to the front in the same "
+                       "place on its page. They're below as front, back.")
+        for note in scan_notes:
+            st.warning(note)
         if files and len(files) % 2:
             st.error(f"{len(files)} photos — need an even number (front + back per card).")
             if st.button(f"Remove all {len(files)} photos"):
                 st.session_state.up_n += 1
                 st.rerun()
             return
-        if pre and len(files) > 2:
+        if pre and len(files) + 2 * len(scan_pairs) > 2:
             st.error("Listing one chosen card: upload exactly 2 photos (front + back).")
             return
-        if not files:
+        if not files and not scan_pairs:
             return
+        shots = [x for pair in scan_pairs for x in pair]
+        idx, how = cached_pairs(tuple(x.file_id for x in files), [(x.name, x.getvalue()) for x in files])             if files else ([], "your scans")
+        idx = [(2 * k, 2 * k + 1) for k in range(len(scan_pairs))] + [(a + len(shots), b + len(shots)) for a, b in idx]
+        files = shots + files
         ids = tuple(x.file_id for x in files)
-        idx, how = cached_pairs(ids, [(x.name, x.getvalue()) for x in files])
         db.set_setting("last_photo_upload", {"how": how, "names": [x.name for x in files],   # to diagnose order issues
                                              "at": int(time.time() * 1000), "pairs": idx})
         auto = [i for pair in idx for i in pair]
@@ -118,6 +137,30 @@ def upload_panel():
             db.set_setting("strategy", strategy)
             db.set_setting("sheet_add", to_sheet)
             process(pairs, strategy, pct, (pre["lang"], pre["id"]) if pre else None, to_sheet)
+
+
+class Shot:
+    """A card cut out of a scan, standing in for an uploaded file (name, getvalue, file_id)."""
+    def __init__(self, name, data):
+        import hashlib
+        self.name, self._data, self.file_id = name, data, "scan-" + hashlib.md5(data).hexdigest()
+
+    def getvalue(self):
+        return self._data
+
+
+@st.cache_data(max_entries=3, show_spinner="Cutting the cards out of your scans…")
+def _scan_cards(key, _named):
+    return scans.split_uploads(_named)
+
+
+def _scan_split(files):
+    """(scan card pairs as Shots, the uploads that are ordinary photos, notes)."""
+    if not files:
+        return [], [], []
+    cards, singles, notes = _scan_cards(tuple(x.file_id for x in files), [(x.name, x.getvalue()) for x in files])
+    return ([(Shot(f"{lab} front.png", f), Shot(f"{lab} back.png", b)) for lab, f, b in cards],
+            [files[i] for i in singles], notes)
 
 
 def _sheet_all(on):
@@ -513,10 +556,22 @@ def _record_sales():
         pass   # the daily job and Settings → sync sold catch up
 
 
+def _matches(text, *fields):
+    """Pure. Every word of the search appears somewhere in the fields (any order, any case)."""
+    hay = " ".join(str(f or "") for f in fields).lower()
+    return all(w in hay for w in (text or "").lower().split())
+
+
+LIVE_SORTS = {"Newest first": lambda r: -r["#"], "Oldest first": lambda r: r["#"],
+              "Price: high to low": lambda r: -(r["Price £"] or 0), "Price: low to high": lambda r: r["Price £"] or 0,
+              "Most above market": lambda r: -(r["vs market"] if r["vs market"] == r["vs market"] and r["vs market"] is not None else -9)}
+
+
 def live_listings():
-    if not db.q("SELECT 1 FROM drafts WHERE status='posted' LIMIT 1"):
+    posted = db.q("SELECT * FROM drafts WHERE status='posted' ORDER BY id DESC")
+    if not posted:
         return
-    section("Live on eBay")
+    section(f"Live on eBay ({len(posted)})")
     h1, h2 = st.columns([1, 4])
     if h1.button("↻ Sync from eBay"):
         _sync_live.clear()
@@ -525,9 +580,9 @@ def live_listings():
     except Exception as e:
         synced = []
         h2.warning(f"Couldn't read prices from eBay: {e}")
-    posted = db.q("SELECT * FROM drafts WHERE status='posted' ORDER BY id DESC LIMIT 100")
     if synced:
         h2.caption("Picked up from eBay: " + ", ".join(f"#{i} £{o:.2f}→£{n:.2f}" for i, o, n in synced))
+        posted = db.q("SELECT * FROM drafts WHERE status='posted' ORDER BY id DESC")
     else:
         h2.caption("Prices are the ones actually on eBay, including changes made in Seller Hub.")
     pct, stale_days = float(db.setting("pct_below")), int(db.setting("stale_days"))
@@ -544,27 +599,56 @@ def live_listings():
         floor = d.get("profit_floor") or listing.profit_floor(d.get("market") or mkt, listing.cost_of(d))
         need, new = listing.stale_check(price, mkt, days, stale_days, pct, floor)
         current[p["id"]] = price
-        rows.append({"Photo": data_uri(photo(p["front_path"], 160)), "#": p["id"], "Title": d.get("title"),
+        rows.append({"Photo": None, "#": p["id"], "Title": d.get("title"), "_front": p["front_path"],
+                     "_find": (d.get("name"), d.get("number"), d.get("set_name"), d.get("condition"), d.get("grader")),
                      "Price £": new if fill and new else price, "+ postage": postage, "Market now": mkt,
                      "vs market": (price / mkt - 1) if mkt else None, "Floor £": floor,
                      "Suggested £": new or (max(sugg, floor or 0) if sugg else None),
-                     "Needs": f"⚠ {need}" if need else "", "Added": listed, "Listing": ebay.listing_url(p["listing_id"])})
-    df = pd.DataFrame(rows)
-    flagged = sum(bool(r["Needs"]) for r in rows)
-    st.caption(f"**Market now** = median eBay sold price without postage (as pokepulse shows it) for the card in its "
-               f"condition · **Suggested** = {pct:g} % below market (your default); for a flagged listing (more than "
-               f"10 % above market, or unsold after {stale_days} days) it is also at least 5 % below today's price · "
-               "**Floor** = the lowest price that still makes your minimum profit: suggestions, Best Offer and watcher "
-               "offers never go under it. Edit **Price £** and press Push to change it on eBay.")
-    if flagged and st.button(f"Fill in suggested prices for the {flagged} flagged listing(s)",
-                             help="Only fills the table. Nothing changes on eBay until you press Push."):
-        st.session_state.live_fill = True
-        st.session_state.pop("live_editor", None)
-        st.rerun()
-    edited = st.data_editor(df, hide_index=True, key="live_editor", width="stretch", row_height=64,
-                            disabled=["Photo", "#", "Title", "+ postage", "Market now", "vs market", "Floor £", "Suggested £",
-                                      "Needs", "Added", "Listing"],
+                     "Needs": f"⚠ {need}" if need else "", "_new": new, "_why": need or "", "Days": days,
+                     "Added": listed, "Listing": ebay.listing_url(p["listing_id"])})
+    flagged = [r for r in rows if r["Needs"]]
+
+    f1, f2, f3 = st.columns([3, 2, 1.4])
+    text = f1.text_input("Search live listings", placeholder="Card, set, number, condition, #…", key="live_q",
+                         label_visibility="collapsed")
+    show = f2.segmented_control("Show", ["All", f"Flagged ({len(flagged)})", "No market price"], default="All",
+                                key="live_show", label_visibility="collapsed") or "All"
+    order = f3.selectbox("Sort", list(LIVE_SORTS), key="live_sort", label_visibility="collapsed")
+    shown = [r for r in rows if _matches(text, r["#"], r["Title"], *r["_find"])
+             and (show == "All" or (show.startswith("Flagged") and r["Needs"]) or (show == "No market price" and not r["Market now"]))]
+    shown.sort(key=LIVE_SORTS[order])
+
+    if flagged:
+        with st.container(border=True):
+            st.markdown(f"**{len(flagged)} flagged listing(s): suggested new prices**")
+            st.dataframe(pd.DataFrame([{"#": r["#"], "Card": r["Title"], "Now £": current[r["#"]],
+                                        "Suggested £": r["_new"] or r["Suggested £"],
+                                        "Change £": ((r["_new"] or r["Suggested £"] or current[r["#"]]) - current[r["#"]]),
+                                        "Market £": r["Market now"], "Floor £": r["Floor £"], "Why": r["_why"]}
+                                       for r in flagged]),
+                         hide_index=True, width="stretch",
+                         column_config={k: st.column_config.NumberColumn(format="£%.2f")
+                                        for k in ("Now £", "Suggested £", "Change £", "Market £", "Floor £")})
+            if st.button(f"Fill in these {len(flagged)} suggested price(s) below",
+                         help="Only fills the table. Nothing changes on eBay until you press Push."):
+                st.session_state.live_fill = True
+                st.session_state.live_v = st.session_state.get("live_v", 0) + 1
+                st.rerun()
+    st.caption(f"**Market now** = median eBay sold price without postage for the card in its condition · "
+               f"**Suggested** = {pct:g} % below market (your default); for a flagged listing (more than 10 % above "
+               f"market, or unsold after {stale_days} days) also at least 5 % below today's price · **Floor** = the "
+               "lowest price that still makes your minimum profit. Edit **Price £** and press Push to change it on eBay.")
+    if not shown:
+        st.caption("No live listings match.")
+    df = pd.DataFrame([{k: v for k, v in r.items() if not k.startswith("_")} | {"Photo": data_uri(photo(r["_front"], 160))}
+                       for r in shown], columns=[k for k in rows[0] if not k.startswith("_")])
+    for k in ("Market now", "vs market", "Floor £", "Suggested £"):
+        df[k] = pd.to_numeric(df[k], errors="coerce")   # blank, not 'None', where there's no market price
+    edited = st.data_editor(df, hide_index=True, key=f"live_editor_{st.session_state.get('live_v', 0)}", width="stretch",
+                            row_height=64, height=min(64 * len(df) + 40, 720),
+                            disabled=[c for c in df.columns if c != "Price £"],
                             column_config={"Photo": st.column_config.ImageColumn(width="small"),
+                                           "Title": st.column_config.TextColumn(width="large"),
                                            "Listing": st.column_config.LinkColumn(display_text="Open ↗"),
                                            "Price £": st.column_config.NumberColumn(min_value=0.99, step=0.5, format="£%.2f"),
                                            "+ postage": st.column_config.NumberColumn(format="£%.2f"),
@@ -574,12 +658,12 @@ def live_listings():
                                                format="£%.2f", help="Lowest price that still makes your minimum "
                                                "profit (Settings): cost, or your buy % of market, + min profit %"),
                                            "vs market": st.column_config.NumberColumn(format="percent",
-                                                                                      help="Your total vs market; + = above")})
+                                                                                      help="Your price vs market; + = above"),
+                                           "Days": st.column_config.NumberColumn(help="Days since listed")})
     changes = [(int(b["#"]), float(b["Price £"])) for _, b in edited.iterrows()
                if abs(current[int(b["#"])] - float(b["Price £"])) > 0.004]
-    floors = dict(zip(edited["#"].astype(int), edited["Floor £"]))
-    under = [(did, p, floors[did]) for did, p in changes if floors.get(did) == floors.get(did) and floors.get(did)
-             and p < floors[did] - 0.004]
+    floors = {r["#"]: r["Floor £"] for r in rows}
+    under = [(did, p, floors[did]) for did, p in changes if floors.get(did) and p < floors[did] - 0.004]
     if under:
         st.warning("Under your profit floor, so these would sell below your minimum profit: "
                    + ", ".join(f"#{did} £{p:.2f} (floor £{f:.2f})" for did, p, f in under))
@@ -591,11 +675,59 @@ def live_listings():
             except Exception as e:
                 st.error(f"#{did}: {e}")
         _sync_live.clear()
-        st.session_state.pop("live_editor", None)
+        st.session_state.live_v = st.session_state.get("live_v", 0) + 1
         with st.spinner("Updating your spreadsheet…"):
             sheet.sync_quiet()
         st.rerun()
     watcher_offer_box()
+
+
+def sold_section():
+    sold = []
+    for r in db.q("SELECT id, front_path, created_at, data_json FROM drafts WHERE status='ended'"):
+        d = json.loads(r["data_json"])
+        if d.get("sold_gross") is None:
+            continue
+        listed = (d.get("posted_at") or r["created_at"] or "")[:10]
+        cost = listing.cost_of(d)
+        sold.append({"Photo": r["front_path"], "#": r["id"], "Card": d.get("title"), "Sold on": d.get("sold_at"),
+                     "Listed at £": d.get("price"), "Sold for £": d["sold_gross"], "You got £": d.get("sold_net"),
+                     "Paid £": cost, "Profit £": (d["sold_net"] - cost) if cost and d.get("sold_net") is not None else None,
+                     "Days to sell": (datetime.date.fromisoformat(d["sold_at"][:10]) - datetime.date.fromisoformat(listed)).days
+                     if listed and d.get("sold_at") else None,
+                     "_find": (d.get("name"), d.get("number"), d.get("set_name"))})
+    if not sold:
+        return
+    section(f"Sold ({len(sold)})")
+    s1, s2 = st.columns([3, 1.4])
+    text = s1.text_input("Search sales", placeholder="Card, set, number, #…", key="sold_q", label_visibility="collapsed")
+    period = s2.segmented_control("Period", ["All", "30 days", "7 days"], default="All", key="sold_period",
+                                  label_visibility="collapsed") or "All"
+    since = "" if period == "All" else (datetime.date.today() - datetime.timedelta(days=int(period.split()[0]))).isoformat()
+    shown = sorted((r for r in sold if (r["Sold on"] or "") >= since and _matches(text, r["#"], r["Card"], *r["_find"])),
+                   key=lambda r: (r["Sold on"] or "", r["#"]), reverse=True)
+    net = sum(r["You got £"] or 0 for r in shown)
+    st.caption(f"{len(shown)} sale(s) · sold for **{money(sum(r['Sold for £'] for r in shown))}** · you got "
+               f"**{money(net)}** (after eBay's fees and your posting cost, as in your spreadsheet)")
+    if not shown:
+        return
+    df = pd.DataFrame([{k: v for k, v in r.items() if k != "_find"} | {"Photo": data_uri(photo(r["Photo"], 160))}
+                       for r in shown])
+    for k in ("Listed at £", "Sold for £", "You got £", "Paid £", "Profit £", "Days to sell"):
+        df[k] = pd.to_numeric(df[k], errors="coerce")
+    st.dataframe(df, hide_index=True, width="stretch", row_height=64, height=min(64 * len(df) + 40, 560),
+                 column_config={"Photo": st.column_config.ImageColumn(width="small"),
+                                "Card": st.column_config.TextColumn(width="large"),
+                                **{k: st.column_config.NumberColumn(format="£%.2f")
+                                   for k in ("Listed at £", "Sold for £", "You got £", "Paid £", "Profit £")}})
+
+
+def offer_groups(plan):
+    """Pure. Watcher-offer plan -> (ready, waiting, blocked) with plain reasons for the ones that can't go."""
+    ready = [p for p in plan if p["send"]]
+    waiting = [p for p in plan if not p["send"] and str(p.get("why", "")).startswith("offered")]
+    blocked = [p for p in plan if not p["send"] and p not in waiting]
+    return ready, waiting, blocked
 
 
 def watcher_offer_box():
@@ -608,17 +740,22 @@ def watcher_offer_box():
         except Exception as e:
             st.caption(f"Couldn't ask eBay which listings have watchers: {e}")
             return
-        go = [p for p in plan if p["send"]]
-        st.caption(f"{len(plan)} of your listings have watchers eBay lets you send an offer to. Each would get "
-                   f"{pct:g} % off for 2 days (Settings), only where that stays at or above your profit floor, and "
-                   "at most once a week per listing. Sales from watchers are usually the quickest.")
-        if plan:
+        ready, waiting, blocked = offer_groups(plan)
+        st.caption(f"People watching a listing can be sent an offer: {pct:g} % off for 2 days (Settings), only if "
+                   "that stays at or above your profit floor, and once a week per listing. Watchers are usually the "
+                   "quickest buyers.")
+        tiles([("Ready to send", len(ready), "offers that keep your profit", bool(ready)),
+               ("Already offered", len(waiting), "waiting a week before the next"),
+               ("Can't send", len(blocked), "would go under your floor, or no market price")])
+        money_cols = {k: st.column_config.NumberColumn(format="£%.2f") for k in ("Price £", "Offer £", "Floor £")}
+        if ready:
+            st.markdown(f"**Ready to send ({len(ready)})**")
             st.dataframe(pd.DataFrame([{"#": p["id"], "Card": p["title"], "Price £": p["price"], "Offer £": p["offer"],
-                                        "Floor £": p["floor"], "Send": "yes" if p["send"] else p["why"]} for p in plan]),
-                         hide_index=True, width="stretch",
-                         column_config={k: st.column_config.NumberColumn(format="£%.2f")
-                                        for k in ("Price £", "Offer £", "Floor £")})
-        if st.button(f"Send {len(go)} offer(s) to watchers", disabled=not go, type="primary",
+                                        "Floor £": p["floor"]} for p in ready]),
+                         hide_index=True, width="stretch", column_config=money_cols)
+        else:
+            st.caption("Nothing to send right now.")
+        if st.button(f"Send {len(ready)} offer(s) to watchers", disabled=not ready, type="primary",
                      help="Buyers watching these listings get a message with the offer price."):
             _, sent, errors = listing.watcher_offers(send=True)
             _offer_plan.clear()
@@ -626,6 +763,23 @@ def watcher_offer_box():
                 st.success(f"Sent {sent} offer(s)")
             for e in errors:
                 st.error(e)
+        if waiting:
+            with st.expander(f"Already offered ({len(waiting)}): next offer possible a week later"):
+                st.dataframe(pd.DataFrame([{"#": p["id"], "Card": p["title"], "Price £": p["price"],
+                                            "Offered on": p["why"].split()[1].rstrip(","),
+                                            "Next offer from": (datetime.date.fromisoformat(p["why"].split()[1].rstrip(","))
+                                                                + datetime.timedelta(days=7)).isoformat()}
+                                           for p in waiting]),
+                             hide_index=True, width="stretch", column_config=money_cols)
+        if blocked:
+            with st.expander(f"Can't send ({len(blocked)})"):
+                st.dataframe(pd.DataFrame([{"#": p["id"], "Card": p["title"], "Price £": p["price"],
+                                            "Offer would be £": p["offer"], "Floor £": p["floor"],
+                                            "Why": "Offer would be under your profit floor" if "floor £" in p["why"]
+                                            else "No market price, so no safe floor to check against"
+                                            if "no market" in p["why"] else p["why"]} for p in blocked]),
+                             hide_index=True, width="stretch",
+                             column_config=money_cols | {"Offer would be £": st.column_config.NumberColumn(format="£%.2f")})
 
 
 @st.cache_data(ttl=600, show_spinner=False)
