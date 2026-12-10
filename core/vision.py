@@ -16,10 +16,9 @@ except ImportError:
     pass
 from pydantic import BaseModel
 
-MODEL = "claude-opus-5-5"
-# ponytail: list prices are not fetched; these USD per million tokens (input, output) are set high on purpose so the
-# running total overstates the real bill and the cap is hit early, never late. Lower them if the console shows less.
-PRICE = {"claude-opus-5-5": (15.0, 75.0), "claude-sonnet-5-5": (3.0, 15.0)}
+MODEL = "claude-sonnet-5-5"   # 27/29 on misread cards at ~$0.003 each (Haiku 25/29, Opus ~10x the price)
+# USD per million tokens (input, output), platform.claude.com/docs/en/about-claude/pricing on 2026-12-10
+PRICE = {"claude-opus-5-5": (4.0, 20.0), "claude-sonnet-5-5": (2.0, 10.0), "claude-haiku-5-5": (0.10, 0.50)}
 
 
 def claude_budget():
@@ -34,7 +33,7 @@ def claude_spent():
 def _charge(model, usage):
     """Adds one call's cost to the running total in the settings table."""
     from . import db
-    i, o = PRICE.get(model, PRICE["claude-opus-5-5"])
+    i, o = next((p for m, p in PRICE.items() if str(model).startswith(m)), PRICE["claude-opus-5-5"])
     tok_in = usage.input_tokens + (getattr(usage, "cache_creation_input_tokens", 0) or 0) \
         + (getattr(usage, "cache_read_input_tokens", 0) or 0)
     db.set_setting("claude_spend_usd", round(claude_spent() + (tok_in * i + usage.output_tokens * o) / 1e6, 4))
@@ -332,7 +331,7 @@ def _claude(front_path, back_path, client=None):
         output_config={"effort": "medium"}, output_format=CardRead,
         messages=[{"role": "user", "content": [*imgs, {"type": "text", "text": "Identify and grade this card."}]}],
     )
-    _charge(MODEL, resp.usage)
+    _charge(resp.model, resp.usage)
     if resp.stop_reason == "refusal" or resp.parsed_output is None:
         raise RuntimeError(f"Claude could not read this pair (stop_reason={resp.stop_reason})")
     return resp.parsed_output
@@ -432,7 +431,7 @@ def grade_photos(images, client=None):
         model=GRADE_MODEL, max_tokens=1500, system=GRADE_SYSTEM, output_format=PhotoGrade,
         messages=[{"role": "user", "content": [*imgs, {"type": "text", "text": f"The {len(images)} photos of one listing. Grade the card."}]}],
     )
-    _charge(GRADE_MODEL, resp.usage)
+    _charge(resp.model, resp.usage)
     if resp.stop_reason == "refusal" or resp.parsed_output is None:
         raise RuntimeError(f"Claude could not grade these photos (stop_reason={resp.stop_reason})")
     return resp.parsed_output
