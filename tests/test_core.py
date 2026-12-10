@@ -1296,8 +1296,9 @@ def test_second_read_merge():
                 set_name_en=None, variant="normal", graded=False, grader=None, grade=None, cert_number=None,
                 condition="LP", condition_notes=[], condition_summary="", uncertain_fields=["number"])
     ocr = vision.OcrRead(**base, candidate_ids=[], condition_check="chips")
-    assert vision.unsure(ocr) and not vision.unsure(ocr.model_copy(update={"candidate_ids": ["a"]}))
-    one = ocr.model_copy(update={"candidate_ids": ["a"]})
+    assert vision.unsure(ocr) and not vision.unsure(ocr.model_copy(update={"candidate_ids": ["a"], "number": "113/217"}))
+    assert vision.unsure(ocr.model_copy(update={"candidate_ids": ["a"], "number": "013"}))   # no total: check
+    one = ocr.model_copy(update={"candidate_ids": ["a"], "number": "113/217"})
     assert not vision.unsure(one.model_copy(update={"language": "ja"}))   # Japanese on one card: no paid read
     assert vision.unsure(one.model_copy(update={"language": "ko"}))
     import os

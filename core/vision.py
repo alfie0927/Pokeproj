@@ -288,8 +288,10 @@ def read_card(front_path, back_path, client=None):
 
 def unsure(r):
     """Pure. A local read worth a (paid) second look: no single catalogue card, no name, or a Chinese / Korean card
-    (no catalogue to check those against). A Japanese or English read that lands on exactly one card is trusted."""
-    return r.language in ("zh", "ko") or len(r.candidate_ids or []) != 1 or not r.name_printed
+    (no catalogue to check those against), or a number without its '/total' (on the 129 listed cards: 0 of 100 right
+    reads, 21 of 29 wrong ones). A Japanese or English read with the full number on exactly one card is trusted."""
+    return (r.language in ("zh", "ko") or len(r.candidate_ids or []) != 1 or not r.name_printed
+            or "/" not in (r.number or ""))
 
 
 def merge_reads(ocr, cl):
