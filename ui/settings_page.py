@@ -246,5 +246,7 @@ def page():
         if st.button("Test Marketplace Insights access"):
             ok, msg = prices.test_insights()
             (st.success if ok else st.warning)(msg)
-    st.caption(f"Card reading: **{vision.backend()}** — set VISION_BACKEND = \"claude\" + ANTHROPIC_API_KEY in "
-               "secrets for AI identification and condition grading.")
+    st.caption("Card reading: OCR on this computer; " + (
+        f"Claude double-checks only cards it isn't sure of. Claude spend so far about "
+        f"${vision.claude_spent():.2f} of a ${vision.claude_budget():.0f} cap (estimated on the high side)."
+        if os.environ.get("ANTHROPIC_API_KEY") else "add ANTHROPIC_API_KEY to secrets for a Claude second read."))

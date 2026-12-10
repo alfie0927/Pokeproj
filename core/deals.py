@@ -153,7 +153,7 @@ def cond_text(cond):
 
 def photo_check(full, declared):
     """A raw card's own photos decide: (reason to ignore the listing or None, condition, notes). Free checks first
-    (a back photo must exist and not sit on a white background); then, with ANTHROPIC_API_KEY set, Claude grades the
+    (a back photo must exist and not sit on a white background); then, with CLAUDE_GRADE_DEALS = "1", Claude grades the
     corners / edges / surface from the photos and a grade below the declared one wins. Photo problems never hide a
     listing by accident: download or grading errors fall back to the declared condition."""
     ims = []
@@ -166,7 +166,8 @@ def photo_check(full, declared):
         return None, declared, []
     backs, whites = [vision.is_card_back(i) for i in ims], [vision.on_white(i) for i in ims]
     grade = None
-    if os.environ.get("ANTHROPIC_API_KEY") and vision.photo_verdict(backs, whites, None, declared)[0] is None:
+    # Paid per listing, so opt-in (CLAUDE_GRADE_DEALS = "1"); the key alone only identifies the user's own cards
+    if os.environ.get("CLAUDE_GRADE_DEALS") == "1" and vision.claude_ok() and vision.photo_verdict(backs, whites, None, declared)[0] is None:
         try:
             grade = vision.grade_photos(ims)
         except Exception as e:

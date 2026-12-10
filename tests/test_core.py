@@ -1297,6 +1297,20 @@ def test_second_read_merge():
                 condition="LP", condition_notes=[], condition_summary="", uncertain_fields=["number"])
     ocr = vision.OcrRead(**base, candidate_ids=[], condition_check="chips")
     assert vision.unsure(ocr) and not vision.unsure(ocr.model_copy(update={"candidate_ids": ["a"]}))
+    one = ocr.model_copy(update={"candidate_ids": ["a"]})
+    assert not vision.unsure(one.model_copy(update={"language": "ja"}))   # Japanese on one card: no paid read
+    assert vision.unsure(one.model_copy(update={"language": "ko"}))
+    import os
+    old, spent = os.environ.get("ANTHROPIC_API_KEY"), vision.claude_spent
+    try:   # the spend cap stops the second read
+        os.environ["ANTHROPIC_API_KEY"] = "x"; vision.claude_spent = lambda: 1e9
+        assert not vision.claude_ok()
+        vision.claude_spent = lambda: 0.0
+        assert vision.claude_ok()
+    finally:
+        vision.claude_spent = spent
+        if old is None: os.environ.pop("ANTHROPIC_API_KEY", None)
+        else: os.environ["ANTHROPIC_API_KEY"] = old
     cl = vision.CardRead(**{**base, "name_en": "Mega Lucario ex", "name_printed": "Mega Lucario ex",
                             "number": "113/217", "condition": "NM", "uncertain_fields": []})
     m = vision.merge_reads(ocr, cl)

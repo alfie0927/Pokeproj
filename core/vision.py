@@ -17,6 +17,32 @@ except ImportError:
 from pydantic import BaseModel
 
 MODEL = "claude-opus-5-5"
+# ponytail: list prices are not fetched; these USD per million tokens (input, output) are set high on purpose so the
+# running total overstates the real bill and the cap is hit early, never late. Lower them if the console shows less.
+PRICE = {"claude-opus-5-5": (15.0, 75.0), "claude-sonnet-5-5": (3.0, 15.0)}
+
+
+def claude_budget():
+    return float(os.environ.get("CLAUDE_BUDGET_USD") or 90)
+
+
+def claude_spent():
+    from . import db
+    return float(db.setting("claude_spend_usd", 0) or 0)
+
+
+def _charge(model, usage):
+    """Adds one call's cost to the running total in the settings table."""
+    from . import db
+    i, o = PRICE.get(model, PRICE["claude-opus-5-5"])
+    tok_in = usage.input_tokens + (getattr(usage, "cache_creation_input_tokens", 0) or 0) \
+        + (getattr(usage, "cache_read_input_tokens", 0) or 0)
+    db.set_setting("claude_spend_usd", round(claude_spent() + (tok_in * i + usage.output_tokens * o) / 1e6, 4))
+
+
+def claude_ok():
+    """A key is set and the spend cap (CLAUDE_BUDGET_USD, default $90) isn't reached."""
+    return bool(os.environ.get("ANTHROPIC_API_KEY")) and claude_spent() < claude_budget()
 
 SYSTEM = """You identify and grade Pokémon TCG cards for eBay UK listings.
 Image 1 is the FRONT, image 2 should be the BACK of the same card (or the same graded slab).
@@ -249,6 +275,9 @@ def read_card(front_path, back_path, client=None):
     r = _ocr(front_path, back_path)
     if not os.environ.get("ANTHROPIC_API_KEY") or not unsure(r):
         return r
+    if not claude_ok():
+        r.uncertain_fields = r.uncertain_fields + [f"second read skipped (Claude spend cap ${claude_budget():.0f} reached)"]
+        return r
     try:
         c = _claude(front_path, back_path, client)
     except Exception as e:   # no credit, network: keep the local read
@@ -258,8 +287,9 @@ def read_card(front_path, back_path, client=None):
 
 
 def unsure(r):
-    """Pure. A local read worth a second look."""
-    return r.language != "en" or len(r.candidate_ids or []) != 1 or not r.name_printed
+    """Pure. A local read worth a (paid) second look: no single catalogue card, no name, or a Chinese / Korean card
+    (no catalogue to check those against). A Japanese or English read that lands on exactly one card is trusted."""
+    return r.language in ("zh", "ko") or len(r.candidate_ids or []) != 1 or not r.name_printed
 
 
 def merge_reads(ocr, cl):
@@ -292,14 +322,15 @@ def _jpeg_b64(path, max_edge=2576):
 def _claude(front_path, back_path, client=None):
     import anthropic
     client = client or anthropic.Anthropic()
-    imgs = [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": _jpeg_b64(p)}}
-            for p in (front_path, back_path)]
+    imgs = [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": _jpeg_b64(p, 1568)}}
+            for p in (front_path, back_path)]   # 1568 px: enough for the number, about 1/3 the tokens of 2576
     resp = client.beta.messages.parse(
-        model=MODEL, max_tokens=16000, system=SYSTEM,
+        model=MODEL, max_tokens=8000, system=SYSTEM,
         betas=["server-side-fallback-2026-07-01"], fallbacks="default",
-        output_config={"effort": "high"}, output_format=CardRead,
+        output_config={"effort": "medium"}, output_format=CardRead,
         messages=[{"role": "user", "content": [*imgs, {"type": "text", "text": "Identify and grade this card."}]}],
     )
+    _charge(MODEL, resp.usage)
     if resp.stop_reason == "refusal" or resp.parsed_output is None:
         raise RuntimeError(f"Claude could not read this pair (stop_reason={resp.stop_reason})")
     return resp.parsed_output
@@ -399,6 +430,7 @@ def grade_photos(images, client=None):
         model=GRADE_MODEL, max_tokens=1500, system=GRADE_SYSTEM, output_format=PhotoGrade,
         messages=[{"role": "user", "content": [*imgs, {"type": "text", "text": f"The {len(images)} photos of one listing. Grade the card."}]}],
     )
+    _charge(GRADE_MODEL, resp.usage)
     if resp.stop_reason == "refusal" or resp.parsed_output is None:
         raise RuntimeError(f"Claude could not grade these photos (stop_reason={resp.stop_reason})")
     return resp.parsed_output
