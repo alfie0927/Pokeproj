@@ -66,12 +66,17 @@ def warnings(price, market, stats, read, matched):
     return w
 
 
-LANG_NAME = {"ja": "Japanese", "zh": "Chinese"}   # anything else is English
+LANG_NAME = {"ja": "Japanese", "zh": "Chinese", "ko": "Korean"}   # anything else is English
+
+
+VARIANT_NAME = {"normal": "Non Holo", "holo": "Holo", "reverse_holo": "Reverse Holo", "first_edition": "1st Edition"}
 
 
 def title_for(d):
     cond = f"{d['grader']} {d['grade']}" if d["graded"] else d["condition"] or "NM"
-    parts = [d["name"], d["number"], d.get("stamp") and f"{d['stamp']} Stamp", d.get("sealed") and "Sealed", d["set_name"], d.get("rarity") or "",
+    # the print says which copy it is when the card came in more than one (the photo told them apart)
+    var = VARIANT_NAME.get(d.get("variant")) if d.get("variant_shown") or d.get("variant") == "first_edition" else None
+    parts = [d["name"], d["number"], var, d.get("stamp") and f"{d['stamp']} Stamp", d.get("sealed") and "Sealed", d["set_name"], d.get("rarity") or "",
              LANG_NAME.get(d["language"], ""), cond, "Pokemon Card"]
     t = re.sub(r"\s+", " ", " ".join(p for p in parts if p)).strip()
     while len(t) > 80 and d.get("rarity") and d["rarity"] in t:  # drop rarity first, then truncate
@@ -136,11 +141,13 @@ def price_draft(d, strategy, pct):
     market, stats, basis = (None, None, None)
     first = d["name"].split(" ")[0]
     pool = ThreadPoolExecutor(1)   # the cheapest-listing lookup runs alongside the market lookup below
-    stamp, sealed = bool(d.get("stamp")), bool(d.get("sealed"))   # stamped / still-sealed copies: priced only off
-    special = stamp or sealed                                        # listings like them, never stored plain-card data
+    stamp, sealed = bool(d.get("stamp")), bool(d.get("sealed"))   # stamped / still-sealed / reverse holo copies: priced
+    rev = d.get("variant") == "reverse_holo"                         # only off listings like them, never the plain card's
+    special = stamp or sealed or rev                                 # stored data
     low = pool.submit(ebay.lowest_listing, f"{d['name']} {d['number'].split('/')[0]}" + prices.lang_word(lang)
-                      + (" pokemon center" if stamp else "") + (" sealed" if sealed else ""),
-                      lambda t: prices.title_ok(t, [first], number=d["number"], lang=lang, stamp=stamp, sealed=sealed),
+                      + (" pokemon center" if stamp else "") + (" sealed" if sealed else "") + (" reverse holo" if rev else ""),
+                      lambda t: prices.title_ok(t, [first], number=d["number"], lang=lang, stamp=stamp, sealed=sealed,
+                                                reverse=rev),
                       d["grader"] if d["graded"] else None, d["grade"], d["condition"] or "NM")
     pool.shutdown(wait=False)
     if card_key and not special:
@@ -160,7 +167,7 @@ def price_draft(d, strategy, pct):
     if market is None:
         try:   # nothing stored (card not in the catalogue, or no data yet): live eBay search for 'name number'
             market, stats, basis = prices.searched_market(d["name"], d["number"], lang, grader, d["grade"], d["condition"],
-                                                          stamp, sealed)
+                                                          stamp, sealed, rev)
         except (ebay.EbayError, ebay.requests.RequestException) as e:   # eBay down/timeout: fall back, don't crash
             d.setdefault("errors", []).append(str(e))
     d["price_check"] = (stats or {}).get("check") or ([] if market else ["no eBay data: set the price"])
@@ -179,13 +186,15 @@ def build_draft(front, back, strategy, pct, card=None):
     """card=(lang, card_id) when the user already chose the card (e.g. 'List this card' on the Prices page):
     photos are still read for slab/grade, but the catalog card is the one given."""
     read = vision.read_card(front, back)
-    lang = read.language if read.language in ("ja", "zh") else "en"
+    lang = read.language if read.language in ("ja", "zh", "ko") else "en"
     if card:
         lang = card[0]
         cands = [c for c in [catalog.card(*card)] if c]
         if cands:
             read.name_en = catalog.english_name(lang, cands[0]) or cands[0]["name"]
             read.uncertain_fields = [f for f in read.uncertain_fields if f not in ("name", "number", "set_code")]
+    elif lang in ("zh", "ko") or getattr(read, "not_tcg", False):   # not in the catalogue: name and number as read
+        cands = []
     elif getattr(read, "candidate_ids", None) is not None:     # OCR backend already resolved against the catalog
         cands = [c for c in (catalog.card(lang, i) for i in read.candidate_ids) if c]
     else:
@@ -193,12 +202,15 @@ def build_draft(front, back, strategy, pct, card=None):
     # several matches: nothing is chosen (or priced) until you pick one; pricing the first guess gave a Mew GG10
     # (worth ~£48) the £475 market of a Pokémon Rumble Mew
     c = cands[0] if len(cands) == 1 else None
+    variant, from_photo = vision.foil_variant(front, c) if c and not read.graded else (read.variant, False)
+    if read.variant == "first_edition":
+        variant, from_photo = "first_edition", False
     d = {"read": read.model_dump(), "candidates": [x["id"] for x in cands], "language": lang,
          "card_key": f"{lang}:{c['id']}" if c else None, "card_id": c and c["id"],
          "image_ref": catalog.image(c) if c else None,
          "name": read.name_en, "number": catalog.printed_number(c) if c else read.number,
          "set_name": (catalog.set_label(lang, c) if c and lang in ("en", "ja") else read.set_name_en) or read.set_code or "",
-         "rarity": string.capwords(c.get("rarity") or "") if c else None, "variant": read.variant, "stamp": read.stamp,
+         "rarity": string.capwords(c.get("rarity") or "") if c else None, "variant": variant, "variant_shown": from_photo, "stamp": read.stamp,
          "sealed": bool(getattr(read, "sealed", False)),
          "graded": read.graded, "grader": read.grader, "grade": read.grade, "cert_number": read.cert_number,
          "condition": None if read.graded else (read.condition or "NM")}
@@ -206,7 +218,8 @@ def build_draft(front, back, strategy, pct, card=None):
     d["title"], d["description"], d["aspects"] = title_for(d), description_for(d, read), aspects_for(d)
     d["warnings"] = warnings(d["price"], d["market"], stats, read, bool(c)) + \
         ([d["strategy_warning"]] if d["strategy_warning"] else []) + (["Several catalog matches — pick the right one"] if len(cands) > 1 else []) \
-        + ([read.condition_check] if getattr(read, "condition_check", None) else [])
+        + ([read.condition_check] if getattr(read, "condition_check", None) else []) \
+        + ([f"{VARIANT_NAME[variant]} read from the foil in the photo: check it"] if from_photo else [])
     return d
 
 

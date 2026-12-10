@@ -24,7 +24,13 @@ Image 1 is the FRONT, image 2 should be the BACK of the same card (or the same g
 Identify: the English name of the card (even if the card is Japanese), the name exactly as printed,
 the collector number exactly as printed (e.g. "199/165", "TG05/TG30", "SVP 123"), the printed set code
 if visible (bottom-left, e.g. "MEW", "SV2a"), and the English set name if you know it. Language "en", "ja" or "zh"
-(Chinese; anything else "other"). Variant: reverse_holo only if the whole card body outside the art is holofoil.
+(Chinese), "ko" (Korean; Hangul text), anything else "other". The collector number exactly as printed, with any prefix
+and total ("GG51/GG70", "SV116/SV122", "TG06/TG30", "SWSH282", "SVP 097", "MEP 011"); "" if none is printed.
+name_en: the card's official English name with its prefix and suffix ("Hisuian Samurott V", "N's Reshiram",
+"Mega Charizard X ex", "Galarian Articuno"). Read the name from the card itself, not the artwork.
+not_tcg: true if this is not a Pokémon Trading Card Game card, e.g. a card from a Pokémon Old Maid (ババ抜き)
+or playing-card deck, a sticker or a trading-figure card; then name_en is what it shows (e.g. "Ditto Old Maid card").
+Variant: reverse_holo only if the whole card body outside the art is holofoil.
 
 If it is in a grading slab, read grader, grade and certification number from the label; condition is then null.
 
@@ -43,7 +49,7 @@ back of the same card/slab (e.g. two fronts, different cards)."""
 
 class CardRead(BaseModel):
     pair_ok: bool
-    language: Literal["en", "ja", "zh", "other"]
+    language: Literal["en", "ja", "zh", "ko", "other"]
     name_en: str
     name_printed: str
     number: str
@@ -59,6 +65,7 @@ class CardRead(BaseModel):
     condition_summary: str
     uncertain_fields: list[str]
     stamp: Optional[str] = None   # 'Pokemon Center': a stamped copy, priced apart from the plain card
+    not_tcg: bool = False         # not a Pokémon TCG card (Old Maid / Babanuki deck, sticker, jumbo...): no catalogue
 
 
 PC_STAMP = re.compile(r"(?:pok\S{0,2}mon\s*)?cent(?:er|re)", re.I)   # the stamp is its own line; 'Pokémon' is often lost
@@ -235,7 +242,40 @@ def backend():
 
 
 def read_card(front_path, back_path, client=None):
-    return _claude(front_path, back_path, client) if backend() == "claude" else _ocr(front_path, back_path)
+    """OCR on this computer; with ANTHROPIC_API_KEY set, a read it isn't sure of (no single catalogue card, a
+    non-English card, no name) is read again by Claude, whose identity wins. VISION_BACKEND=claude: Claude for all."""
+    if backend() == "claude":
+        return _claude(front_path, back_path, client)
+    r = _ocr(front_path, back_path)
+    if not os.environ.get("ANTHROPIC_API_KEY") or not unsure(r):
+        return r
+    try:
+        c = _claude(front_path, back_path, client)
+    except Exception as e:   # no credit, network: keep the local read
+        r.uncertain_fields = r.uncertain_fields + [f"second read failed ({type(e).__name__})"]
+        return r
+    return merge_reads(r, c)
+
+
+def unsure(r):
+    """Pure. A local read worth a second look."""
+    return r.language != "en" or len(r.candidate_ids or []) != 1 or not r.name_printed
+
+
+def merge_reads(ocr, cl):
+    """Pure. Claude's identity of the card over the local read; the local photo checks (condition from the back,
+    sealed, slab label) stay. candidate_ids None: the catalogue is searched again with the new name and number."""
+    out = ocr.model_copy(update=dict(
+        language=cl.language if cl.language != "other" else ocr.language, name_en=cl.name_en,
+        name_printed=cl.name_printed, number=cl.number, set_code=cl.set_code, set_name_en=cl.set_name_en,
+        variant=cl.variant, not_tcg=cl.not_tcg, candidate_ids=None,
+        stamp=ocr.stamp or cl.stamp,
+        uncertain_fields=[f for f in ocr.uncertain_fields if f not in ("name", "number")] + cl.uncertain_fields
+        + ["card read by Claude (the local read wasn't sure)"]))
+    if cl.graded and not ocr.graded:
+        out = out.model_copy(update=dict(graded=True, grader=cl.grader, grade=cl.grade, cert_number=cl.cert_number,
+                                         condition=None))
+    return out
 
 
 # ---------------------------------------------------------------- Claude (paid, optional)
@@ -865,9 +905,19 @@ def _chips(hsv, card, dist, width):
     if width < 600:
         return None
     white = ((card > 0) & (dist >= 0.002) & (dist < 0.04) & (hsv[..., 1] < 70) & (hsv[..., 2] > 170)).astype(np.uint8)
-    _, _, st, _ = cv2.connectedComponentsWithStats(white, connectivity=8)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(white, connectivity=8)
+    if n < 2:
+        return 0.0
+    blue = (hsv[..., 0] >= 100) & (hsv[..., 0] <= 135) & (hsv[..., 1] > 80)
+    art = ((card > 0) & (dist >= 0.02) & ~blue).astype(np.uint8)   # the back's artwork inside the blue frame
+    touch = np.zeros(n, bool)
+    touch[np.unique(lab[(cv2.dilate(art, np.ones((3, 3), np.uint8)) > 0) & (lab > 0)])] = True
+    sat = np.bincount(lab.ravel(), weights=hsv[..., 1].ravel().astype(float), minlength=n) / np.maximum(st[:, 4], 1)
+    # not wear: the artwork's own light swirl where it meets the frame, and the scanner's light glancing off the cut
+    # edge (it stays bluish, saturation 37+; worn-through card is white, under 37)
+    keep = ~touch[1:] & (sat[1:] < 37)
     area = st[1:, cv2.CC_STAT_AREA] / (width / 1000) ** 2
-    return round(float(area[area >= 4].sum()), 1)
+    return round(float(area[(area >= 4) & keep].sum()), 1)
 
 
 def back_wear(path):
@@ -990,6 +1040,60 @@ def art_pick(card, cands, margin=0.08, min_top=0.5):
         return ranked
     top, second = sc[ranked[0]["id"]], (sc[ranked[1]["id"]] if len(ranked) > 1 else -1.0)
     return [ranked[0]] if top >= min_top and top - second >= margin else ranked
+
+
+FOIL_ART, FOIL_BODY = (0.12, 0.50, 0.09, 0.91), (0.56, 0.86, 0.07, 0.93)   # picture window; text box below it
+REVERSE_AT = 2.3   # text-box glitter above the catalogue picture's: reverse holos 2.4-4.5, plain bodies 0.3-2.1
+
+
+def _glitter(img, box):
+    """Fine speckle a foil adds: median of the high-passed L, a, b channels in a region of a 630x880 card."""
+    import cv2
+    import numpy as np
+    y0, y1, x0, x1 = box
+    r = cv2.cvtColor(np.ascontiguousarray(img[int(880 * y0):int(880 * y1), int(630 * x0):int(630 * x1)]),
+                     cv2.COLOR_RGB2LAB).astype(np.float32)
+    return [float(np.median(np.abs(r[..., k] - cv2.GaussianBlur(r[..., k], (0, 0), 3)))) for k in range(3)]
+
+
+@lru_cache(maxsize=512)
+def _ref_glitter(url):
+    import io
+    import cv2
+    import numpy as np
+    from . import ebay
+    r = ebay._http.get(url, timeout=15)
+    r.raise_for_status()
+    ref = cv2.resize(np.array(Image.open(io.BytesIO(r.content)).convert("RGB")), (630, 880), interpolation=cv2.INTER_AREA)
+    return _glitter(ref, FOIL_ART), _glitter(ref, FOIL_BODY)
+
+
+def foil_variant(front_path, card):
+    """('normal' / 'holo' / 'reverse_holo', checked_from_photo) for the picked catalogue card. Only printings the
+    catalogue lists are possible; when there's more than one, the photo decides: a reverse holo's foil covers the text
+    box (the catalogue picture shows it plain), a holo's covers the picture."""
+    import cv2
+    import numpy as np
+    from . import catalog
+    v = card.get("variants") or {}
+    opts = [k for k, on in (("normal", v.get("normal")), ("holo", v.get("holo")), ("reverse_holo", v.get("reverse"))) if on]
+    if len(opts) <= 1:
+        return (opts[0] if opts else "normal"), False
+    try:
+        a = np.asarray(ImageOps.exif_transpose(Image.open(front_path)).convert("RGB"))
+        q = card_quad(a)
+        img = warp_card(a, q, 630, 880) if q is not None else cv2.resize(a, (630, 880))
+        ref_art, ref_body = _ref_glitter(catalog.image(card))
+    except Exception:
+        return opts[0], False
+    body = _glitter(img, FOIL_BODY)[0] - ref_body[0]
+    if "reverse_holo" in opts and body >= REVERSE_AT:
+        return "reverse_holo", True
+    rest = [o for o in opts if o != "reverse_holo"]
+    if len(rest) == 1:
+        return rest[0], True
+    art = _glitter(img, FOIL_ART)
+    return ("holo" if (art[1] + art[2]) - (ref_art[1] + ref_art[2]) > 1.2 else "normal"), True
 
 
 def check_pick(card, pick, lang, name, reads):

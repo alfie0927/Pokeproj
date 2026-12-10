@@ -11,7 +11,7 @@ import threading
 import cv2
 import numpy as np
 
-from . import scan_edge as edge
+from . import card_fit, scan_edge as edge
 
 _lock = threading.Lock()   # scan_edge keeps the batch's card size in module globals
 
@@ -79,13 +79,8 @@ def sameness(cards):
 
 
 def _crop_page(page):
-    mk = edge.card_mask(page, edge.bg_colour(page))
-    cards, notes = [], []
-    for box in edge.page_boxes(mk):
-        ln, nt, _ = edge.measure(page, mk, box)
-        cards.append(edge.cut(page, ln))
-        notes.append(nt)
-    return cards, notes
+    W, H = card_fit.card_size(page, edge.bg_colour(page))   # per page: the scanner's stretch varies scan to scan
+    return card_fit.crop_page(page, W, H, W / 63.0)[0]
 
 
 def _natural(label):
@@ -102,26 +97,20 @@ def crop_sheets(sheets):
     if len(sheets) % 2:
         notes.append(f"{sheets[-1][0]}: no partner page (fronts and backs come as two pages), left out")
     png = lambda im: cv2.imencode(".png", im)[1].tobytes()
-    with _lock:
-        masks = [edge.card_mask(p, edge.bg_colour(p)) for _, p in sheets[:4]]
-        edge.calibrate(masks, sheets[0][1].shape[1])
+    with _lock:   # scan_edge keeps the card size it measures in module globals
         for i in range(0, len(sheets) - 1, 2):
             (la, pa), (lb, pb) = sheets[i], sheets[i + 1]
-            ca, na = _crop_page(pa)
-            cb, nb = _crop_page(pb)
+            ca = _crop_page(pa)
+            cb = _crop_page(pb)
             if sameness(ca) > sameness(cb):          # the backs page came first
-                ca, cb, na, nb, la, lb = cb, ca, nb, na, lb, la
+                ca, cb, la, lb = cb, ca, lb, la
             if len(ca) != len(cb):
-                notes.append(f"{la} + {lb}: {len(ca)} fronts but {len(cb)} backs, so these pages were left out. "
-                             "Cards touching on the scanner can merge: space them out and scan again, or add them "
-                             "as single photos")
+                notes.append(f"{la} + {lb}: found {len(ca)} fronts but {len(cb)} backs, so these pages were left "
+                             "out. Check nothing on that page is covered or off the glass, or add those cards as "
+                             "single photos")
                 continue
             for k, (f, b) in enumerate(zip(ca, cb), 1):
                 out.append((f"{la} card {k}", png(f), png(b)))
-                side = [s for s in na[k - 1] + nb[k - 1]]
-                if side:
-                    notes.append(f"{la} card {k}: an edge touched a neighbour, so it was set from the card size "
-                                 f"({', '.join(side)}): check it's whole")
     return out, notes
 
 

@@ -380,6 +380,11 @@ def draft_details(r, d):
         f2.selectbox("Grade", list(ebay.GRADE_IDS), key=k("grade"), **on("grade"),
                      index=list(ebay.GRADE_IDS).index(str(d["grade"])) if str(d["grade"]) in ebay.GRADE_IDS else 0)
         f3.text_input("Cert number", d.get("cert_number") or "", key=k("cert"), **on("cert"))
+        prints = list(listing.VARIANT_NAME)
+        f2.selectbox("Print", prints, index=prints.index(d.get("variant")) if d.get("variant") in prints else 0,
+                     format_func=listing.VARIANT_NAME.get, key=k("variant"), **on("variant"),
+                     help="Holo, reverse holo or plain: read from the foil in the photo when the card came in more "
+                          "than one. Changing it updates the title and the price")
         f3.selectbox("Raw condition", CONDITIONS, index=CONDITIONS.index(d["condition"] or "NM"), key=k("cond"), **on("cond"))
         p1, p2 = info.columns(2)
         p1.number_input("Market £ (your own figure, e.g. from pokepulse; 0 = eBay solds)",
@@ -417,11 +422,16 @@ def details_changed(did, reprice=False, status=None, wkey=None, field=None):
     old_price = d.get("price")
     changed_own = abs(own - float(d.get("own_market") or 0)) > 0.004
     changed_stamp = stamp != bool(d.get("stamp")) or sealed != bool(d.get("sealed"))
+    variant = v("variant", d.get("variant") or "normal")
+    untouched = d["title"] == listing.title_for(d)   # before anything changes: your own title is never rewritten
+    if variant != (d.get("variant") or "normal"):   # a print you chose: the title names it and it's priced as that print
+        d["variant"], d["variant_shown"] = variant, True
+        changed_stamp = True
     if sealed and not graded:
         cond = "NM"
         changed_cond = d["condition"] != "NM"
     old_title, old_desc = d["title"], d["description"]
-    auto_title = title == old_title == listing.title_for(d)   # untouched: follows condition, stamp, card
+    auto_title = title == old_title and untouched   # untouched: follows condition, stamp, card
     d["stamp"] = "Pokemon Center" if stamp else None   # stamped / sealed / plain copies are priced apart
     d["sealed"] = sealed
     if not graded and changed_cond:
@@ -436,6 +446,8 @@ def details_changed(did, reprice=False, status=None, wkey=None, field=None):
         d.update(card_id=card_id, card_key=f"{d['language']}:{card_id}", image_ref=catalog.image(cc),
                  number=catalog.printed_number(cc), rarity=string.capwords(cc.get("rarity") or ""),
                  set_name=cc["set"]["name"] if d["language"] == "en" else d["set_name"])
+        if d.get("variant") != "first_edition" and not d.get("graded"):
+            d["variant"], d["variant_shown"] = vision.foil_variant(row["front_path"], cc)
     if auto_title:
         d["title"] = listing.title_for(d)
     if listing.needs_reprice(old_price, price, changed_card, changed_cond or changed_own or changed_stamp, reprice):

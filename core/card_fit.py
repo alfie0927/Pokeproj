@@ -1,0 +1,223 @@
+"""Find and cut every card on a scanner page by fitting a card-sized rectangle to it.
+
+Only the places where the plain scanner background meets a card count as edges, and each side must face the right
+way (the left side of a card has background on its left and card on its right), so lines inside the artwork, the
+scanner lid's light strip and tape can't pull a box off. The four sides are fitted together at the card's real size,
+so a side that touches a neighbour is held in place by the other three. Tilt up to 6 degrees is straightened."""
+from concurrent.futures import ThreadPoolExecutor
+
+import cv2
+import numpy as np
+
+from . import scan_edge as edge
+
+FAR = 10.0   # distances are capped: a side with no edge near it scores this
+
+
+def side_pts(w, h, n, inset=0.1):
+    t = np.linspace(-0.5 + inset, 0.5 - inset, n)   # rounded corners left out
+    return {"L": np.c_[np.full(n, -w / 2), t * h], "R": np.c_[np.full(n, w / 2), t * h],
+            "T": np.c_[t * w, np.full(n, -h / 2)], "B": np.c_[t * w, np.full(n, h / 2)]}
+
+
+def rot(p, th):
+    c, s = np.cos(th), np.sin(th)
+    return np.c_[p[:, 0] * c - p[:, 1] * s, p[:, 0] * s + p[:, 1] * c]
+
+
+def edge_maps(img, bg, f=1):
+    """Per side, the distance (px, capped at FAR) to the nearest background/card edge facing that way."""
+    if f > 1:
+        img = cv2.resize(img, None, fx=1 / f, fy=1 / f, interpolation=cv2.INTER_AREA)
+    card = edge.card_mask(img, bg).astype(np.uint8)
+    bgm = cv2.morphologyEx(1 - card, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))   # dark specks in a card aren't background
+    card = 1 - bgm
+    k = 2 if f == 1 else 1
+    sh = lambda m, dx, dy: np.roll(np.roll(m, -dy, 0), -dx, 1)   # out[y, x] = m[y + dy, x + dx]
+    edges = {"L": sh(bgm, -k, 0) & sh(card, k, 0), "R": sh(card, -k, 0) & sh(bgm, k, 0),
+             "T": sh(bgm, 0, -k) & sh(card, 0, k), "B": sh(card, 0, -k) & sh(bgm, 0, k)}
+    return {sd: np.minimum(cv2.distanceTransform((1 - e).astype(np.uint8), cv2.DIST_L2, 3), FAR).astype(np.float32)
+            for sd, e in edges.items()}
+
+
+def chamfer(dts, cx, cy, th, w, h, offs, n=48):
+    """(K,) for each centre offset: summed over the sides, the mean distance from the side to an edge facing the right
+    way, over its best 70% (a stretch touching a neighbour doesn't count against it). Lower is better."""
+    tot = 0
+    for sd, p in side_pts(w, h, n).items():
+        if sd not in dts:
+            continue
+        dt = dts[sd]
+        hh, ww = dt.shape
+        q = rot(p, th) + (cx, cy)
+        X = np.rint(q[None, :, 0] + offs[:, None, 0]).astype(int)
+        Y = np.rint(q[None, :, 1] + offs[:, None, 1]).astype(int)
+        off = (X < 0) | (X >= ww) | (Y < 0) | (Y >= hh)
+        v = np.where(off, FAR, dt[np.clip(Y, 0, hh - 1), np.clip(X, 0, ww - 1)])
+        tot = tot + np.sort(v, axis=1)[:, : int(n * 0.7)].mean(1)
+    return tot
+
+
+def _side_kernel(w, h, th, sd):
+    m = int(np.ceil(np.hypot(w, h) / 2)) + 2
+    k = np.zeros((2 * m + 1, 2 * m + 1), np.float32)
+    q = np.rint(rot(side_pts(w, h, int(max(w, h)))[sd], th) + m).astype(int)
+    k[q[:, 1], q[:, 0]] = 1
+    return k / k.sum()
+
+
+def find_cards(page, W, H, bg, f=12, maxdeg=4.5, step=1.5, thr=32.0):
+    """Every card on the page, as [(cx, cy, degrees, score)] at full resolution. A card-sized outline is slid over the
+    page at each tilt; a card is where it lies along background/card edges."""
+    pad = int(np.hypot(W, H) / f / 2) + 4   # off the page counts as no edge
+    dts = {sd: cv2.copyMakeBorder(v, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=FAR)
+           for sd, v in edge_maps(page, bg, f).items()}
+    best = ang = None
+    for d in np.arange(-maxdeg, maxdeg + 1e-9, step):
+        s = sum(cv2.filter2D(dts[sd], -1, _side_kernel(W / f, H / f, np.deg2rad(d), sd)) for sd in "LRTB")
+        s = s[pad:-pad, pad:-pad]
+        if best is None:
+            best, ang = s, np.full(s.shape, d, np.float32)
+        else:
+            m = s < best
+            best[m], ang[m] = s[m], d
+    hh, ww = best.shape
+    ry, rx = int(H / f / 2) - 2, int(W / f / 2) - 2   # a whole card must lie on the page
+    best[:ry], best[hh - ry:], best[:, :rx], best[:, ww - rx:] = 99, 99, 99, 99
+    out = []
+    while True:
+        y, x = np.unravel_index(np.argmin(best), best.shape)
+        if best[y, x] > thr:
+            return out
+        out.append((float(x * f), float(y * f), float(ang[y, x]), float(best[y, x])))
+        sy, sx = int(H / f * 0.8), int(W / f * 0.8)   # no second card overlapping this one
+        best[max(0, y - sy):y + sy + 1, max(0, x - sx):x + sx + 1] = 99
+
+
+def _grid(r, step=1.0):
+    v = np.arange(-r, r + 1e-9, step)
+    return np.array([(a, b) for a in v for b in v], np.float32)
+
+
+def _best_height(page, c, th, W, H, bg, f=4):
+    """The card's height on this scan within 3% of H (the scanner's stretch along its travel varies a little)."""
+    m = max(W, H) * 0.53 + 40
+    x0, y0 = int(max(0, c[0] - m)), int(max(0, c[1] - m))
+    dts = edge_maps(page[y0:int(c[1] + m), x0:int(c[0] + m)], bg, f)
+    cc, offs = (c - (x0, y0)) / f, _grid(32 / f)
+    best = min(((float(chamfer(dts, cc[0], cc[1], th + np.deg2rad(d), W / f, h / f, offs).min()), h)
+                for h in H * np.arange(0.97, 1.0301, 0.005) for d in (-1, 0, 1)))
+    return best[1]
+
+
+def fit(page, cx, cy, W, H, bg, deg=0.0):
+    """Refine one card: centre and tilt, coarse to fine. Returns (corners TL, TR, BR, BL in page px, score)."""
+    th, c = np.deg2rad(deg), np.array([cx, cy], float)
+    for f, r, dr, dstep in ((4, 32, 1.5, 0.25), (2, 6, 0.3, 0.1), (1, 2, 0.1, 0.05)):
+        m = max(W, H) / 2 + r + 24
+        x0, y0 = int(max(0, c[0] - m)), int(max(0, c[1] - m))
+        x1, y1 = int(min(page.shape[1], c[0] + m)), int(min(page.shape[0], c[1] + m))
+        dts = edge_maps(page[y0:y1, x0:x1], bg, f)
+        offs = _grid(r / f)
+        cc = (c - (x0, y0)) / f
+        res = []
+        for d in np.arange(-dr, dr + 1e-9, dstep):
+            s = chamfer(dts, cc[0], cc[1], th + np.deg2rad(d), W / f, H / f, offs)
+            k = int(np.argmin(s))
+            res.append((float(s[k]), th + np.deg2rad(d), offs[k]))
+        score, th, o = min(res, key=lambda z: z[0])
+        c = c + o * f
+    cc = c - (x0, y0)   # how close each side lies to an edge (px; FAR = none seen, e.g. touching a neighbour)
+    sides = {sd: float(chamfer({sd: dts[sd]}, cc[0], cc[1], th, W, H, np.zeros((1, 2), np.float32))[0]) for sd in "LRTB"}
+    move = _snap(page[y0:y1, x0:x1], cc, th, W, H, [sd for sd in "LRTB" if sides[sd] > 2])
+    loc = np.array([(-W / 2 - move["L"], -H / 2 - move["T"]), (W / 2 + move["R"], -H / 2 - move["T"]),
+                    (W / 2 + move["R"], H / 2 + move["B"]), (-W / 2 - move["L"], H / 2 + move["B"])])
+    seen = {sd: sides[sd] <= 2 or sd in move["snapped"] for sd in "LRTB"}
+    return rot(loc, th) + c, seen
+
+
+NORMAL = {"L": (-1, 0), "R": (1, 0), "T": (0, -1), "B": (0, 1)}
+
+
+def _snap(img, cc, th, W, H, todo, reach=12, n=96):
+    """Sides with no background beside them (touching a neighbour): moved, within `reach` px, onto the sharpest
+    straight colour change along them, which is where this card's edge meets the next card. {side: px outward}."""
+    out = {"L": 0, "R": 0, "T": 0, "B": 0, "snapped": set()}
+    if not todo:
+        return out
+    lab = cv2.GaussianBlur(cv2.cvtColor(img, cv2.COLOR_BGR2LAB).astype(np.float32), (3, 3), 0)
+    g = {"x": np.zeros(lab.shape[:2], np.float32), "y": np.zeros(lab.shape[:2], np.float32)}
+    g["x"][:, 2:-2] = np.abs(lab[:, 4:] - lab[:, :-4]).sum(2)
+    g["y"][2:-2] = np.abs(lab[4:] - lab[:-4]).sum(2)
+    pts = side_pts(W, H, n)
+    for sd in todo:
+        q = rot(pts[sd], th) + cc
+        nv = rot(np.array([NORMAL[sd]], float), th)[0]
+        gm = g["x" if sd in "LR" else "y"]
+        ds = np.arange(-reach, reach + 1)
+        v = []
+        for d in ds:
+            X = np.clip(np.rint(q[:, 0] + d * nv[0]).astype(int), 0, gm.shape[1] - 1)
+            Y = np.clip(np.rint(q[:, 1] + d * nv[1]).astype(int), 0, gm.shape[0] - 1)
+            v.append(np.median(gm[Y, X]))
+        v = np.array(v)
+        k = int(np.argmax(v))
+        if v[k] > 20 and v[k] > 2 * np.median(v):   # a clear, straight edge
+            out[sd] = int(ds[k])
+            out["snapped"].add(sd)
+    return out
+
+
+def cut(page, corners, ppm, trim=2, rotate=True):
+    """The card straightened to its real 63 x 88 shape (scanners stretch one way a little), outside its rounded corners
+    black, turned 180 degrees (scans come in upside down), with a black border."""
+    tl, tr, br, bl = (np.asarray(p, float) for p in corners)
+    ux, uy = (tr - tl) / np.linalg.norm(tr - tl), (bl - tl) / np.linalg.norm(bl - tl)
+    w = int(round((np.linalg.norm(tr - tl) + np.linalg.norm(br - bl)) / 2)) - 2 * trim
+    h = int(round(w * 88 / 63))
+    src = np.float32([tl + trim * (ux + uy), tr + trim * (-ux + uy), br - trim * (ux + uy), bl + trim * (ux - uy)])
+    dst = np.float32([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]])
+    card = cv2.warpPerspective(page, cv2.getPerspectiveTransform(src, dst), (w, h), flags=cv2.INTER_CUBIC)
+    r = int(round(2.8 * ppm))
+    mk = np.zeros((h, w), np.uint8)
+    cv2.rectangle(mk, (r, 0), (w - 1 - r, h - 1), 255, -1)
+    cv2.rectangle(mk, (0, r), (w - 1, h - 1 - r), 255, -1)
+    for x, y in ((r, r), (w - 1 - r, r), (r, h - 1 - r), (w - 1 - r, h - 1 - r)):
+        cv2.circle(mk, (x, y), r, 255, -1, lineType=cv2.LINE_AA)
+    card[mk == 0] = 0
+    if rotate:
+        card = cv2.rotate(card, cv2.ROTATE_180)
+    b = int(round(3.47 * ppm))
+    return cv2.copyMakeBorder(card, b, b, b, b, cv2.BORDER_CONSTANT, value=(0, 0, 0))
+
+
+def grid_order(found, H):
+    """Cards in reading order on the page as scanned (rows top to bottom, then left to right)."""
+    rows = []
+    for c in sorted(found, key=lambda c: c[1]):
+        if rows and c[1] - rows[-1][-1][1] < H / 2:
+            rows[-1].append(c)
+        else:
+            rows.append([c])
+    return [c for row in rows for c in sorted(row, key=lambda c: c[0])]
+
+
+def card_size(page, bg):
+    """(W, H) of a card on this page in px: measured from the cards, else 63 x 88 mm at the page's resolution."""
+    small = cv2.resize(page, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)   # half size: plenty, 4x quicker
+    W, H = edge.calibrate([edge.card_mask(small, bg)], small.shape[1])
+    return 2 * W, 2 * H
+
+
+def crop_page(page, W, H, ppm):
+    """([card images] in grid order, [True where the crop is worth a look]). A crop is worth a look when neither of
+    two opposite sides could be seen (both touch neighbours), so the card's place that way rests on the size alone."""
+    bg = edge.bg_colour(page)
+    found = find_cards(page, W, H, bg)
+    with ThreadPoolExecutor(4) as ex:   # OpenCV lets the threads run side by side
+        H = float(np.median(list(ex.map(lambda c: _best_height(page, np.array(c[:2]), np.deg2rad(c[2]), W, H, bg),
+                                        found[:5])) or [H]))
+        found = grid_order(found, H)
+        fits = list(ex.map(lambda c: fit(page, c[0], c[1], W, H, bg, c[2]), found))
+    unsure = [not (s["L"] or s["R"]) or not (s["T"] or s["B"]) for _, s in fits]
+    return [cut(page, corners, ppm) for corners, _ in fits], unsure

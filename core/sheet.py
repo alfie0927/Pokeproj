@@ -32,10 +32,34 @@ def workbook_path():
     return found[0] if found else None
 
 
+def name_from_title(d):
+    """Pure. The card name in a title you wrote yourself: the title without what the automatic title adds after
+    the card (set, rarity, language, condition, 'Pokemon Card'). 'Mega Abomasnow ex 157/132 NM Pokemon Card' ->
+    'Mega Abomasnow ex 157/132'; your own extras stay ('Slowpoke 55/62 Fossil 1ST EDITION Common LP' ->
+    'Slowpoke 55/62 1ST EDITION')."""
+    t = f" {d.get('title') or ''} "
+    drop = ["Pokemon Card", "Pokémon Card", "Japanese", "Chinese", "Korean", d.get("set_name"), d.get("rarity"),
+            d.get("graded") and f"{d.get('grader') or ''} {d.get('grade') or ''}".strip(), "NM", "LP", "MP", "HP"]
+    for w in sorted({w for w in drop if w}, key=len, reverse=True):
+        t = re.sub(rf"(?i)(?<!\S){re.escape(w)}(?!\S)", " ", t)
+    return " ".join(t.split())
+
+
 def card_label(d):
-    """Pure. How the workbook names a card: 'Charizard ex 183/165', graded 'Rayquaza VMAX TG20/TG30 ACE 9'."""
+    """Pure. How the workbook names a card: 'Charizard ex 183/165', graded 'Rayquaza VMAX TG20/TG30 ACE 9'.
+    A title you've written yourself names the card instead (you fixed a misread name in it)."""
+    from .listing import title_for
+    try:
+        own = bool(d.get("title") and d.get("name") and d.get("number")) and d["title"] != title_for(d)
+    except KeyError:   # not a full draft
+        own = False
+    if own:
+        s = name_from_title(d)
+        if s:
+            return s + (f" {d['grader'].upper()} {d.get('grade') or ''}".rstrip() if d.get("graded") and d.get("grader") else "")
     if not (d.get("name") and d.get("number")):   # card not identified: the listing title says what it is
-        return (d.get("title") or d.get("name") or "")[:60]
+        t = re.sub(r"(?i)\s+(?:NM|LP|MP|HP)?\s*Pok[eé]mon Card$", "", d.get("title") or "")
+        return (t or d.get("name") or "")[:60]
     s = f"{d['name']} {d['number']}".strip() + (f" {d['stamp']}" if d.get("stamp") else "") + (" Sealed" if d.get("sealed") else "")
     if d.get("graded") and d.get("grader"):
         s += f" {d['grader'].upper()} {d.get('grade') or ''}".rstrip()
@@ -47,7 +71,8 @@ def items():
     out = []
     for r in db.q("SELECT id, data_json FROM drafts WHERE status IN ('posted', 'ended') AND listing_id IS NOT NULL"):
         d = json.loads(r["data_json"])
-        out.append({"sku": f"PP-{r['id']}", "name": card_label(d), "listing": d.get("price"),
+        auto = card_label({**d, "title": None}) if d.get("name") and d.get("number") else None
+        out.append({"sku": f"PP-{r['id']}", "name": card_label(d), "auto": auto, "listing": d.get("price"),
                     "sold": d.get("sold_net"), "gross": d.get("sold_gross"), "add": bool(d.get("to_sheet"))})
     return out
 
@@ -102,6 +127,8 @@ def plan(rows, items, first_row=FIRST_ROW):
         else:
             claimed.add(i)
             row, r = first_row + i, rows[i]
+            if it.get("auto") and r[0] == it["auto"] != it["name"]:   # still the misread name this app wrote
+                writes.append((row, A, it["name"]))
         if it["sold"] is None:
             if it["listing"] is not None and r[3] in (None, "") and r[2] != it["listing"]:
                 writes.append((row, C, it["listing"]))

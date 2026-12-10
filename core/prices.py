@@ -225,13 +225,16 @@ def sealed_card(title):
     return bool(SEALED.search(title or "")) and not LOOSE.search(title or "")
 
 
-def title_ok(title, required=(), excluded=TITLE_JUNK, number=None, lang=None, stamp=False, sealed=None):
+def title_ok(title, required=(), excluded=TITLE_JUNK, number=None, lang=None, stamp=False, sealed=None, reverse=False):
     """Does an active-listing title describe this exact card/product? stamp: only Pokémon Center stamped copies.
+    reverse: only reverse holo copies.
     sealed=True: only cards still in their wrapper; False: those left out (they sell for more); None: no rule
     (sealed products)."""
     if sealed is not None and sealed_card(title) != sealed:   # None: sealed products (boxes, ETBs)
         return False
     t = title.lower()
+    if reverse and not re.search(r"\brev(?:erse)?\b", t):
+        return False
     if stamp:
         if not _has_any(t, STAMPED):
             return False
@@ -250,12 +253,14 @@ def title_ok(title, required=(), excluded=TITLE_JUNK, number=None, lang=None, st
         return False
     if lang == "zh" and not _has_any(t, ("chinese", "simplified", "s-chinese")):
         return False
+    if lang == "ko" and not _has_any(t, ("korean", "kor")):
+        return False
     return True
 
 
 def lang_word(lang):
     """Word added to an eBay search so it finds that language's copies (English needs none)."""
-    return {"ja": " japanese", "zh": " chinese"}.get(lang, "")
+    return {"ja": " japanese", "zh": " chinese", "ko": " korean"}.get(lang, "")
 
 
 def junk_title(title, lang="en", number=None):
@@ -938,7 +943,7 @@ def solid(stats):
     return bool(stats) and (stats.get("kind") in ("sold", "override") or (stats.get("kind") == "asks" and stats["n"] >= 5))
 
 
-def searched_value(items, b, name_en, number, lang, stamp=False, sealed=False):
+def searched_value(items, b, name_en, number, lang, stamp=False, sealed=False, reverse=False):
     """Pure. Median total (price + postage) of the search results that are this exact card in bucket `b`
     (graded/played/other-language/junk/risky-seller listings dropped, then accessories under 40 % of the median
     and outliers). Returns (median, n) or (None, 0)."""
@@ -948,7 +953,7 @@ def searched_value(items, b, name_en, number, lang, stamp=False, sealed=False):
         if not (it.get("price") or {}).get("value") or not it.get("title"):
             continue
         t = round(float(it["price"]["value"]) + _ship(it), 2)
-        if ask_bucket(it) == b and title_ok(it["title"], [first], number=number, lang=lang, stamp=stamp, sealed=sealed) and not risky_seller(it, t):
+        if ask_bucket(it) == b and title_ok(it["title"], [first], number=number, lang=lang, stamp=stamp, sealed=sealed, reverse=reverse)                 and not risky_seller(it, t):
             totals.append(t)
     if not totals:
         return None, 0
@@ -1128,7 +1133,8 @@ def item_market(card_key, grader=None, grade=None, condition="NM"):
         f"{b}{tag} · estimate: {a['n']} listings' median {note} (no solds yet)"
 
 
-def searched_market(name_en, number, lang, grader=None, grade=None, condition="NM", stamp=False, sealed=False):
+def searched_market(name_en, number, lang, grader=None, grade=None, condition="NM", stamp=False, sealed=False,
+                    reverse=False):
     """Estimated sold price (without postage) from one live eBay UK search for '<name> <number>' (e.g.
     'Charizard ex 183/165'): the median fixed-price listing in the same condition × SOLD_PER_ASK.
     Raw LP/MP/HP = × condition multiplier. (value, stats, basis), or (None, None, None) when nothing matches."""
@@ -1137,10 +1143,10 @@ def searched_market(name_en, number, lang, grader=None, grade=None, condition="N
     if grader and not grade:
         return None, None, None   # graded but grade unknown: no bucket to price from
     q = re.sub(r"\s*&\s*", " & ", f"{name_en.strip()} {number.strip()}") + lang_word(lang) \
-        + (" pokemon center" if stamp else "") + (" sealed" if sealed else "")
+        + (" pokemon center" if stamp else "") + (" sealed" if sealed else "") + (" reverse holo" if reverse else "")
     b = _bucket(grader, grade)
     items = ebay.search_active(q)
-    value, n = searched_value(items, b, name_en, number, lang, stamp, sealed)
+    value, n = searched_value(items, b, name_en, number, lang, stamp, sealed, reverse)
     if value is None:
         return None, None, None
     r, note = sold_per_ask(value)
@@ -1148,7 +1154,7 @@ def searched_market(name_en, number, lang, grader=None, grade=None, condition="N
     pts = None if grader or condition in (None, "NM") else condition_points(   # the same search's played copies
         [(it["title"], round(float(it["price"]["value"]) + _ship(it), 2)) for it in items
          if (it.get("price") or {}).get("value") and it.get("title") and ask_bucket(it) in ("Raw", "Raw played")
-         and title_ok(it["title"], [first], number=number, lang=lang, stamp=stamp, sealed=sealed)])
+         and title_ok(it["title"], [first], number=number, lang=lang, stamp=stamp, sealed=sealed, reverse=reverse)])
     val, tag = _cond(round(value * r, 2), condition, bool(grader), pts)
     return val, {"kind": "search", "n": n, "low_confidence": n < 3}, \
         f"{b}{tag} · estimate: eBay search '{q}' median of {n} {note} (no solds yet)"

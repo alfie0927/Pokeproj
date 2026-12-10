@@ -1290,6 +1290,67 @@ def test_scan_split_leaves_photos_alone():
     assert scans._natural("IMG_0010.jpg") > scans._natural("IMG_0002.jpg")
 
 
+def test_second_read_merge():
+    from core import vision
+    base = dict(pair_ok=True, language="en", name_en="Mega", name_printed="Mega", number="", set_code=None,
+                set_name_en=None, variant="normal", graded=False, grader=None, grade=None, cert_number=None,
+                condition="LP", condition_notes=[], condition_summary="", uncertain_fields=["number"])
+    ocr = vision.OcrRead(**base, candidate_ids=[], condition_check="chips")
+    assert vision.unsure(ocr) and not vision.unsure(ocr.model_copy(update={"candidate_ids": ["a"]}))
+    cl = vision.CardRead(**{**base, "name_en": "Mega Lucario ex", "name_printed": "Mega Lucario ex",
+                            "number": "113/217", "condition": "NM", "uncertain_fields": []})
+    m = vision.merge_reads(ocr, cl)
+    assert (m.name_en, m.number, m.candidate_ids) == ("Mega Lucario ex", "113/217", None)
+    assert (m.condition, m.condition_check) == ("LP", "chips")      # the local photo checks stay
+    assert "number" not in m.uncertain_fields
+
+
+def test_sheet_name_from_own_title():
+    from core import sheet
+    d = {"name": "bomasnow", "number": "157/132", "title": "Mega Abomasnow ex 157/132 NM Pokemon Card",
+         "set_name": "Mega Evolution", "rarity": "", "language": "en", "graded": False, "grader": None,
+         "grade": None, "condition": "NM"}
+    assert sheet.card_label(d) == "Mega Abomasnow ex 157/132"
+    assert sheet.card_label({**d, "title": "Slowpoke 55/62 Fossil 1ST EDITION Common LP Pokemon Card",
+                             "set_name": "Fossil", "rarity": "Common", "condition": "LP"}) == "Slowpoke 55/62 1ST EDITION"
+    assert sheet.card_label({"name": "", "number": "", "title": "Mega Lucario ex 113/217 NM Pokemon Card"})         == "Mega Lucario ex 113/217"
+
+
+def test_korean_titles():
+    from core import prices
+    assert prices.title_ok("Mew ex 327/190 Korean Pokemon", ["Mew"], number="327/190", lang="ko")
+    assert not prices.title_ok("Mew ex 327/190 Japanese", ["Mew"], number="327/190", lang="ko")
+    assert prices.title_ok("Ditto 132/165 Reverse Holo", ["Ditto"], number="132/165", reverse=True)
+    assert not prices.title_ok("Ditto 132/165 Holo", ["Ditto"], number="132/165", reverse=True)
+
+
+def test_card_fit_tilted_touching():
+    import cv2
+    import numpy as np
+    from core import card_fit
+    W, H = 300, 419                                     # a card at ~4.8 px/mm
+    rng = np.random.default_rng(0)
+    page = np.clip(rng.normal(48, 2, (1300, 1000, 3)), 0, 255).astype(np.uint8)
+    def card(cx, cy, deg, colour):
+        tex = np.clip(rng.normal(colour, 30, (H, W, 3)), 0, 255).astype(np.uint8)
+        M = cv2.getRotationMatrix2D((W / 2, H / 2), deg, 1.0)
+        M[:, 2] += (cx - W / 2, cy - H / 2)
+        warped = cv2.warpAffine(tex, M, page.shape[1::-1])
+        mask = cv2.warpAffine(np.full((H, W), 255, np.uint8), M, page.shape[1::-1]) > 128
+        page[mask] = warped[mask]
+    card(260, 330, 3.0, 150)
+    card(260 + W + 2, 330, 0.0, 90)                     # touching its neighbour on the right
+    card(500, 900, -2.0, 200)
+    bg = np.array([48, 48, 48], float)
+    found = card_fit.find_cards(page, W, H, bg, f=4)
+    assert len(found) == 3, found
+    for cx, cy, d, _ in found:
+        corners, seen = card_fit.fit(page, cx, cy, W, H, bg, d)
+        c = corners.mean(0)
+        want = min([(260, 330), (562, 330), (500, 900)], key=lambda p: np.hypot(p[0] - c[0], p[1] - c[1]))
+        assert np.hypot(want[0] - c[0], want[1] - c[1]) < 4, (c, want)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
