@@ -1410,6 +1410,17 @@ def test_net_share_postage_once_per_order():
     assert prices.net_share(10.0, 1.55, 10.0, 10.0) == 8.45      # one card: the whole posting cost
 
 
+def test_card_fit_select_straddle():
+    from core import card_fit
+    W, H = 100, 140
+    # two touching cards at x=100 and 200; a box straddling both (x=150) scores best but holds less card than the two
+    straddle, a, b = (150, 100, 0, 5.0, 0.9), (100, 100, 0, 20.0, 0.95), (200, 100, 0, 21.0, 0.95)
+    assert sorted(c[0] for c in card_fit.select([straddle, a, b], W, H)) == [100, 200]
+    # one lone card: two boxes half on it and half on background never replace it
+    lone, l2, r2 = (150, 100, 0, 5.0, 0.98), (90, 100, 0, 25.0, 0.5), (210, 100, 0, 26.0, 0.45)
+    assert [c[0] for c in card_fit.select([lone, l2, r2], W, H)] == [150]
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

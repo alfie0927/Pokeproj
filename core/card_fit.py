@@ -27,10 +27,15 @@ def rot(p, th):
 
 def edge_maps(img, bg, f=1):
     """Per side, the distance (px, capped at FAR) to the nearest background/card edge facing that way."""
-    if f > 1:
-        img = cv2.resize(img, None, fx=1 / f, fy=1 / f, interpolation=cv2.INTER_AREA)
+    g = min(f, 4)   # background found at 1/4 size at most: the dark gap between two cards close together is
+    if g > 1:       # only 15-30 px, and at 1/12 size it blurs away, so neighbours look like one wide card
+        img = cv2.resize(img, None, fx=1 / g, fy=1 / g, interpolation=cv2.INTER_AREA)
     card = edge.card_mask(img, bg).astype(np.uint8)
     bgm = cv2.morphologyEx(1 - card, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))   # dark specks in a card aren't background
+    if f > g:       # then shrunk keeping any background in a block, so a gap stays a gap
+        h, w = bgm.shape
+        bgm = (cv2.resize(bgm.astype(np.float32), (int(round(w * g / f)), int(round(h * g / f))),
+                          interpolation=cv2.INTER_AREA) > 0).astype(np.uint8)
     card = 1 - bgm
     k = 2 if f == 1 else 1
     sh = lambda m, dx, dy: np.roll(np.roll(m, -dy, 0), -dx, 1)   # out[y, x] = m[y + dy, x + dx]
@@ -84,14 +89,41 @@ def find_cards(page, W, H, bg, f=12, maxdeg=4.5, step=1.5, thr=32.0):
     hh, ww = best.shape
     ry, rx = int(H / f / 2) - 2, int(W / f / 2) - 2   # a whole card must lie on the page
     best[:ry], best[hh - ry:], best[:, :rx], best[:, ww - rx:] = 99, 99, 99, 99
-    out = []
+    cands = []   # every good place, a third of a card apart (touching cards are a whole card apart)
+    sy, sx = int(H / f * 0.3), int(W / f * 0.3)
     while True:
         y, x = np.unravel_index(np.argmin(best), best.shape)
         if best[y, x] > thr:
-            return out
-        out.append((float(x * f), float(y * f), float(ang[y, x]), float(best[y, x])))
-        sy, sx = int(H / f * 0.8), int(W / f * 0.8)   # no second card overlapping this one
+            break
+        cands.append((float(x * f), float(y * f), float(ang[y, x]), float(best[y, x])))
         best[max(0, y - sy):y + sy + 1, max(0, x - sx):x + sx + 1] = 99
+    cands = [(*c, v) for c, v in zip(cands, filled(page, cands, W, H, bg)) if v >= 0.3]   # not empty background
+    return [c[:4] for c in select(cands, W, H)]
+
+
+def select(cands, W, H):
+    """Pure. cands: (cx, cy, degrees, score, share of the box that is card). Cards that don't overlap, best score
+    first; then a box that alone blocks two boxes which fit side by side and hold about a card more between them
+    (it straddles two touching cards, half of each) is swapped for those two, until nothing changes. Two boxes each
+    half on one lone card hold no more card than it, so they never replace it."""
+    clash = lambda a, b: abs(a[0] - b[0]) < 0.8 * W and abs(a[1] - b[1]) < 0.8 * H
+    cands = sorted(cands, key=lambda c: c[3])
+    out = []
+    for c in cands:
+        if not any(clash(c, o) for o in out):
+            out.append(c)
+    changed = True
+    while changed:
+        changed = False
+        for c in out:
+            free = [u for u in cands if u not in out and [o for o in out if clash(u, o)] == [c]]
+            pair = next(((a, b) for i, a in enumerate(free) for b in free[i + 1:]
+                         if not clash(a, b) and a[4] + b[4] - c[4] >= 0.5), None)
+            if pair:
+                out = [o for o in out if o is not c] + list(pair)
+                changed = True
+                break
+    return out
 
 
 def _grid(r, step=1.0):
@@ -223,16 +255,24 @@ def filled(page, found, W, H, bg, f=4):
     return out
 
 
-def crop_page(page, W, H, ppm):
+def page_height(page, W, H, found=None, bg=None, ex=None):
+    """The card height on this scan: H refined within 3% on up to 5 of its cards."""
+    bg = edge.bg_colour(page) if bg is None else bg
+    found = find_cards(page, W, H, bg) if found is None else found
+    run = (ex.map if ex else map)
+    return float(np.median(list(run(lambda c: _best_height(page, np.array(c[:2]), np.deg2rad(c[2]), W, H, bg),
+                                    found[:5])) or [H]))
+
+
+def crop_page(page, W, H, ppm, refine=True):
     """([card images] in grid order, [True where the crop is worth a look]). Any number of cards: a box that's mostly
     empty background is dropped before anything is measured from it. A crop is worth a look when neither of two
     opposite sides could be seen (both touch neighbours), so the card's place that way rests on the size alone."""
     bg = edge.bg_colour(page)
     found = find_cards(page, W, H, bg)
-    found = [c for c, s in zip(found, filled(page, found, W, H, bg)) if s >= 0.3]
     with ThreadPoolExecutor(4) as ex:   # OpenCV lets the threads run side by side
-        H = float(np.median(list(ex.map(lambda c: _best_height(page, np.array(c[:2]), np.deg2rad(c[2]), W, H, bg),
-                                        found[:5])) or [H]))
+        if refine:
+            H = page_height(page, W, H, found, bg, ex)
         found = grid_order(found, H)
         fits = list(ex.map(lambda c: fit(page, c[0], c[1], W, H, bg, c[2]), found))
     unsure = [not (s["L"] or s["R"]) or not (s["T"] or s["B"]) for _, s in fits]

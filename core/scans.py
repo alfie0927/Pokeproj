@@ -78,9 +78,13 @@ def sameness(cards):
     return float(np.median([float((s[i] * s[j]).sum()) for i in range(len(s)) for j in range(i + 1, len(s))]))
 
 
-def _crop_page(page):
-    W, H = card_fit.card_size(page, edge.bg_colour(page))   # per page: the scanner's stretch varies scan to scan
-    return card_fit.crop_page(page, W, H, W / 63.0)[0]
+def _size(page):
+    return card_fit.card_size(page, edge.bg_colour(page))   # per scan: the scanner's stretch varies scan to scan
+
+
+def _crop_page(page, size):
+    W, H = size
+    return card_fit.crop_page(page, W, H, W / 63.0, refine=False)[0]
 
 
 def _natural(label):
@@ -100,8 +104,13 @@ def crop_sheets(sheets):
     with _lock:   # scan_edge keeps the card size it measures in module globals
         for i in range(0, len(sheets) - 1, 2):
             (la, pa), (lb, pb) = sheets[i], sheets[i + 1]
-            ca = _crop_page(pa)
-            cb = _crop_page(pb)
+            # fronts and backs are the same cards: one size for both, the larger measure (a black border on a dark
+            # backing sheet reads as background, measuring that page's cards short; the backs' blue border doesn't)
+            sa, sb = _size(pa), _size(pb)
+            W = max(sa[0], sb[0])
+            size = (W, max(card_fit.page_height(p, W, max(sa[1], sb[1])) for p in (pa, pb)))
+            ca = _crop_page(pa, size)
+            cb = _crop_page(pb, size)
             if sameness(ca) > sameness(cb):          # the backs page came first
                 ca, cb, la, lb = cb, ca, lb, la
             if len(ca) != len(cb):
