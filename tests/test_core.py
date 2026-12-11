@@ -1390,6 +1390,17 @@ def test_crop_check_flags():
 
 
 
+def test_card_fit_drops_empty_boxes():
+    import numpy as np
+    from core import card_fit
+    rng = np.random.default_rng(0)
+    page = np.full((1200, 1000, 3), (70, 60, 70), np.uint8)                       # dark, even background
+    page[100:500, 100:390] = rng.integers(0, 255, (400, 290, 3), dtype=np.uint8)   # a printed card
+    bg = np.array([70, 60, 70])
+    full, empty = card_fit.filled(page, [(245, 300, 0.0), (700, 800, 0.0)], 290, 400, bg)
+    assert full > 0.9 and empty < 0.1
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

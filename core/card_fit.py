@@ -209,11 +209,27 @@ def card_size(page, bg):
     return 2 * W, 2 * H
 
 
+def filled(page, found, W, H, bg, f=4):
+    """Pure. Share of each found box's inner 80 % that is card (printed texture or not background colour). Empty
+    background framed by tape or the lid's edge scores 0-0.08; real cards 0.62+ (14 real scan pages)."""
+    small = cv2.resize(page, None, fx=1 / f, fy=1 / f, interpolation=cv2.INTER_AREA)
+    mk = edge.card_mask(small, bg)
+    out = []
+    for cx, cy, deg, *_ in found:
+        box = cv2.boxPoints(((cx / f, cy / f), (W * 0.8 / f, H * 0.8 / f), deg)).astype(np.int32)
+        m = np.zeros(mk.shape, np.uint8)
+        cv2.fillPoly(m, [box], 1)
+        out.append(float(mk[m > 0].mean()) if m.any() else 0.0)
+    return out
+
+
 def crop_page(page, W, H, ppm):
-    """([card images] in grid order, [True where the crop is worth a look]). A crop is worth a look when neither of
-    two opposite sides could be seen (both touch neighbours), so the card's place that way rests on the size alone."""
+    """([card images] in grid order, [True where the crop is worth a look]). Any number of cards: a box that's mostly
+    empty background is dropped before anything is measured from it. A crop is worth a look when neither of two
+    opposite sides could be seen (both touch neighbours), so the card's place that way rests on the size alone."""
     bg = edge.bg_colour(page)
     found = find_cards(page, W, H, bg)
+    found = [c for c, s in zip(found, filled(page, found, W, H, bg)) if s >= 0.3]
     with ThreadPoolExecutor(4) as ex:   # OpenCV lets the threads run side by side
         H = float(np.median(list(ex.map(lambda c: _best_height(page, np.array(c[:2]), np.deg2rad(c[2]), W, H, bg),
                                         found[:5])) or [H]))
