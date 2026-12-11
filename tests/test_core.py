@@ -1204,6 +1204,9 @@ def test_thank_plan():
     one = listing.thank_plan([o("1", "jane", 20)], set(), set(), now, 4)[0]["body"]
     assert "buying the Charizard ex 183/165 151 Ultra Rare from us" in one and "feedback" in one
     assert listing.thank_plan([o("9", "x", 1)], set(), set(), datetime(2026, 12, 15, tzinfo=timezone.utc), 4) == []
+    # already left feedback on the item (any case): no message; feedback on someone else's item doesn't count
+    assert listing.thank_plan([o("1", "Jane", 20)], set(), set(), now, 4, left_feedback={("jane", "123")}) == []
+    assert len(listing.thank_plan([o("1", "jane", 20)], set(), set(), now, 4, left_feedback={("bob", "123")})) == 1
 
 
 def test_pokemon_center_stamp():

@@ -483,6 +483,35 @@ def send_watcher_offer(listing_id, pct):
         "offeredItems": [{"listingId": str(listing_id), "discountPercentage": f"{pct:g}", "quantity": 1}]}).json()
 
 
+def feedback_received(days=60):
+    """{(buyer, item id)} for every feedback left for you as a seller in the last `days` days (Trading API
+    GetFeedback, newest first, read-only)."""
+    import datetime
+    since = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)
+    out, page = set(), 1
+    while True:
+        body = ('<?xml version="1.0" encoding="utf-8"?><GetFeedbackRequest xmlns="urn:ebay:apis:eBLBaseComponents">'
+                "<FeedbackType>FeedbackReceivedAsSeller</FeedbackType><DetailLevel>ReturnAll</DetailLevel>"
+                f"<Pagination><EntriesPerPage>200</EntriesPerPage><PageNumber>{page}</PageNumber></Pagination>"
+                "</GetFeedbackRequest>")
+        r = _http.post(hosts()[0] + "/ws/api.dll", data=body.encode(), timeout=30, headers={
+            "X-EBAY-API-CALL-NAME": "GetFeedback", "X-EBAY-API-SITEID": "3", "X-EBAY-API-COMPATIBILITY-LEVEL": "1225",
+            "X-EBAY-API-IAF-TOKEN": _token("user"), "Content-Type": "text/xml"})
+        if xml_first(r.text, "Ack") not in ("Success", "Warning"):
+            raise EbayError(f"GetFeedback: {xml_first(r.text, 'LongMessage') or r.text[:300]}")
+        old = False
+        for fd in re.findall(r"<FeedbackDetail>(.*?)</FeedbackDetail>", r.text, re.S):
+            when = xml_first(fd, "CommentTime") or ""
+            if when and datetime.datetime.fromisoformat(when.replace("Z", "+00:00")) < since:
+                old = True
+                continue
+            out.add(((xml_first(fd, "CommentingUser") or "").lower(), xml_first(fd, "ItemID") or ""))
+        pages = int(xml_first(r.text, "TotalNumberOfPages") or 1)
+        if old or page >= pages:
+            return out
+        page += 1
+
+
 def send_buyer_message(item_id, buyer, subject, body):
     """Message a buyer about an item they bought from you (Trading API AddMemberMessageAAQToPartner).
     Outward-facing: lands in the buyer's eBay inbox. POST is never retried, so it can't send twice."""

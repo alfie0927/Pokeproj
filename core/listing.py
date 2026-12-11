@@ -494,9 +494,10 @@ THANKS = ("Hi {name},\n\nThanks so much for buying {what} from us! We hope it ar
           "Thanks again!")
 
 
-def thank_plan(orders, done_orders, recent_buyers, now, days, max_days=30):
+def thank_plan(orders, done_orders, recent_buyers, now, days, max_days=30, left_feedback=frozenset()):
     """Pure. One thank-you per buyer for paid, uncancelled orders bought between `days` and `max_days` days ago that
-    weren't thanked yet; buyers thanked in the last 30 days (recent_buyers) are skipped.
+    weren't thanked yet; buyers thanked in the last 30 days (recent_buyers) are skipped, and so is an order whose
+    buyer already left feedback on any of its items (left_feedback: {(buyer lower-case, item id)}).
     -> [{'order_ids', 'item_id', 'buyer', 'subject', 'body'}]"""
     by = {}
     for o in orders:
@@ -504,7 +505,8 @@ def thank_plan(orders, done_orders, recent_buyers, now, days, max_days=30):
         buyer, items = (o.get("buyer") or {}).get("username"), o.get("lineItems") or []
         if (o["orderId"] in done_orders or buyer in recent_buyers or not buyer or not items
                 or not days <= (now - bought).days <= max_days or o.get("orderPaymentStatus") != "PAID"
-                or (o.get("cancelStatus") or {}).get("cancelState") not in (None, "NONE_REQUESTED")):
+                or (o.get("cancelStatus") or {}).get("cancelState") not in (None, "NONE_REQUESTED")
+                or any((buyer.lower(), str(li.get("legacyItemId"))) in left_feedback for li in items)):
             continue
         ship = ((o.get("fulfillmentStartInstructions") or [{}])[0].get("shippingStep") or {}).get("shipTo") or {}
         p = by.setdefault(buyer, {"order_ids": [], "item_id": items[0].get("legacyItemId"), "buyer": buyer,
@@ -529,7 +531,9 @@ def thank_buyers(send=False):
     recent = {r["buyer"] for r in db.q("SELECT buyer FROM thanked WHERE at >= ?",
                                        ((now - datetime.timedelta(days=30)).isoformat(),))}
     orders = ebay.orders((now - datetime.timedelta(days=31)).strftime("%Y-%m-%dT%H:%M:%S.000Z"))
-    plan = thank_plan(orders, done, recent, now, int(db.setting("thank_after_days")))
+    # no feedback list, no messages: never ask someone who's already left feedback
+    plan = thank_plan(orders, done, recent, now, int(db.setting("thank_after_days")),
+                      left_feedback=ebay.feedback_received())
     sent, errors = 0, []
     for p in (plan if send else []):
         try:
