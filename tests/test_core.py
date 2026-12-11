@@ -1401,6 +1401,15 @@ def test_card_fit_drops_empty_boxes():
     assert full > 0.9 and empty < 0.1
 
 
+def test_net_share_postage_once_per_order():
+    from core import prices
+    # the 7-card order: paid 13.64 (12.09 cards + 1.55 postage); a 1.41 card is 1.25, not -0.14
+    lines = [3.55, 1.81, 1.41, 1.76, 1.57, 1.74, 1.80]
+    nets = [prices.net_share(13.64, 1.55, x, 13.64) for x in lines]
+    assert nets[2] == 1.25 and min(nets) > 0 and abs(sum(nets) - (13.64 - 1.55)) < 0.05
+    assert prices.net_share(10.0, 1.55, 10.0, 10.0) == 8.45      # one card: the whole posting cost
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

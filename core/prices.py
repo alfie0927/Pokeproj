@@ -598,6 +598,12 @@ def infer_sales(card_key=None):
     return counts
 
 
+def net_share(due, post_cost, line_total, order_total):
+    """Pure. One card's share of what an order paid you, after posting: one parcel per order, so the posting cost
+    is taken once and shared by the cards in it by price (a 7-card order isn't charged postage 7 times)."""
+    return round((due - post_cost) * line_total / (order_total or 1.0), 2)
+
+
 def sync_own_sales(since=None):
     """Your own eBay orders for cards listed through this app -> sales (source 'own'), and each sold draft gets
     sold_gross (item price) and sold_net: its share of what eBay pays you (after eBay's fees and any refund, buyer's
@@ -619,7 +625,7 @@ def sync_own_sales(since=None):
                 continue
             gross = float(li["lineItemCost"]["value"])
             d.update(sold_gross=gross, sold_at=o["creationDate"][:10],
-                     sold_net=round(due * float((li.get("total") or {}).get("value", gross)) / total - post_cost, 2))
+                     sold_net=net_share(due, post_cost, float((li.get("total") or {}).get("value", gross)), total))
             db.run("UPDATE drafts SET data_json=? WHERE id=?", (json.dumps(d), did))
             if d.get("inventory_id"):
                 from . import inventory
