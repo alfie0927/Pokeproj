@@ -185,6 +185,8 @@ def price_draft(d, strategy, pct):
 def build_draft(front, back, strategy, pct, card=None):
     """card=(lang, card_id) when the user already chose the card (e.g. 'List this card' on the Prices page):
     photos are still read for slab/grade, but the catalog card is the one given."""
+    from . import learn
+    learn.apply()   # condition and holo cut-offs learned from your posted cards
     read = vision.read_card(front, back)
     lang = read.language if read.language in ("ja", "zh", "ko") else "en"
     if card:
@@ -438,53 +440,66 @@ def _safe(fn, *a):
         return None
 
 
-def offer_plan(eligible, rows, pct, today=None):
-    """Pure. Watcher offers to send. eligible: listing ids eBay says have watchers to offer to; rows: [(draft id,
-    listing id, draft dict)] of live listings. pct % off the listed price, never under the card's profit floor and
-    at most one offer per listing a week, the first once it has been listed a week without selling. Listings without a known floor (not listed by this app, no market)
-    are left out. Returns [{id, listing_id, title, price, offer, floor, send, why}]."""
+# Weekly markdown for a listing that hasn't sold, one step a week (your rule, whatever the profit floor):
+# week 1 and 2 the listed price drops 5 %, week 3 watchers get an offer 5 % off, week 4 and every week after 10 % off.
+STEPS = [("cut", 5), ("cut", 5), ("offer", 5), ("offer", 10)]
+MIN_PRICE = 0.99   # eBay UK's lowest fixed price
+
+
+def markdown_plan(rows, watched, today=None):
+    """Pure. rows: [(draft id, listing id, draft dict)] of live listings; watched: listing ids eBay says have watchers
+    to offer to. Each listing's next step is due 7 days after its last one (the first 7 days after it was listed).
+    Returns [{id, listing_id, title, price, step, kind, pct, new, due, due_on, why}]: new = the new listed price
+    (cut) or the offer price; why = why a due step does nothing on eBay ('' when it does)."""
     today = today or datetime.date.today()
     out = []
     for did, lid, d in rows:
-        if str(lid) not in {str(x) for x in eligible}:
-            continue
+        step = int(d.get("md_step") or 0)
+        kind, pct = STEPS[min(step, len(STEPS) - 1)]
+        since = (d.get("md_at") or d.get("posted_at") or d.get("_created") or today.isoformat())[:10]
+        due_on = datetime.date.fromisoformat(since) + datetime.timedelta(days=7)
         price = float(d.get("price") or 0)
-        floor = d.get("profit_floor") or profit_floor(d.get("market"), d.get("_cost"))
-        offer = round(price * (1 - pct / 100), 2)
-        last, listed = d.get("watcher_offer_at"), (d.get("posted_at") or d.get("_created") or "")[:10]
-        age = lambda iso: (today - datetime.date.fromisoformat(iso)).days
-        why = ("no market value, so no profit floor" if not floor
-               else f"£{offer:.2f} would be under your floor £{floor:.2f}" if offer < floor
-               else f"offered {last}, waiting a week" if last and (today - datetime.date.fromisoformat(last)).days < 7
-               else f"listed {listed}, offers once unsold for a week" if listed and age(listed) < 7
+        new = round(price * (1 - pct / 100), 2)
+        why = ("already at eBay's lowest price" if kind == "cut" and new < MIN_PRICE
+               else "no watchers to send an offer to" if kind == "offer" and str(lid) not in {str(x) for x in watched}
                else "")
-        out.append({"id": did, "listing_id": str(lid), "title": d.get("title"), "price": price, "offer": offer,
-                    "floor": floor, "send": not why, "why": why})
+        out.append({"id": did, "listing_id": str(lid), "title": d.get("title"), "price": price, "step": step,
+                    "kind": kind, "pct": pct, "new": max(new, MIN_PRICE) if kind == "cut" else new,
+                    "due": today >= due_on, "due_on": due_on.isoformat(), "why": why})
     return out
 
 
-def watcher_offers(send=False, pct=None):
-    """Plan (and with send=True, send) floor-safe offers to the watchers of this app's live listings.
-    Returns (plan, sent, errors)."""
-    pct = float(db.setting("watcher_offer_pct") if pct is None else pct)
+def markdowns(send=False):
+    """Plan (and with send=True, do) the due weekly steps on this app's live listings: lower the eBay price or send
+    watchers an offer. A due step with nothing to do on eBay (no watchers, already at the lowest price) still counts
+    as that week's step. A failed eBay call is left due for next time. Returns (plan, done, errors)."""
+    if send:   # a cut starts from the price actually on eBay (Seller Hub edits) and skips listings that ended
+        sync_live_prices()
     rows = []
     for r in db.q("SELECT id, listing_id, data_json, created_at FROM drafts WHERE status='posted' AND listing_id IS NOT NULL"):
         d = json.loads(r["data_json"])
-        d["_cost"], d["_created"] = cost_of(d), r["created_at"]
+        d["_created"] = r["created_at"]
         rows.append((r["id"], r["listing_id"], d))
-    plan = offer_plan(ebay.watcher_eligible(), rows, pct)
-    sent, errors = 0, []
-    for p in (x for x in plan if x["send"] and send):
+    plan = markdown_plan(rows, ebay.watcher_eligible())
+    done, errors, today = 0, [], datetime.date.today().isoformat()
+    for p in (x for x in plan if x["due"] and send):
         try:
-            ebay.send_watcher_offer(p["listing_id"], pct)
+            if p["kind"] == "cut" and not p["why"]:
+                ebay.set_price(f"PP-{p['id']}", p["new"])
+            elif p["kind"] == "offer" and not p["why"]:
+                ebay.send_watcher_offer(p["listing_id"], p["pct"])
         except Exception as e:
             errors.append(f"#{p['id']}: {e}")
             continue
         d = json.loads(db.q("SELECT data_json FROM drafts WHERE id=?", (p["id"],))[0]["data_json"])
-        d["watcher_offer_at"] = datetime.date.today().isoformat()
+        if p["kind"] == "cut" and not p["why"]:
+            d["price"] = p["new"]
+        d["md_step"], d["md_at"] = p["step"] + 1, today
+        d.setdefault("md_log", []).append(f"{today} {p['kind']} {p['pct']:g}%" + (f" (none: {p['why']})" if p["why"] else
+                                                                                  f" -> £{p['new']:.2f}"))
         db.run("UPDATE drafts SET data_json=? WHERE id=?", (json.dumps(d), p["id"]))
-        sent += 1
-    return plan, sent, errors
+        done += 1
+    return plan, done, errors
 
 
 THANKS_SUBJECT = "Thanks for your order!"

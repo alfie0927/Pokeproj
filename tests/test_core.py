@@ -1164,26 +1164,6 @@ def test_profit_floor():
     t = ebay.best_offer_terms(100, True, 92, 80, floor=95)   # floor above the accept %: decline under it
     assert float(t["autoAcceptPrice"]["value"]) == 95.0 and float(t["autoDeclinePrice"]["value"]) == 94.99
     assert float(ebay.best_offer_terms(100, True, 92, 80)["autoDeclinePrice"]["value"]) == 80.0   # no floor: as set
-    # watcher offers: only eligible listings, never under the floor, once a week
-    from datetime import date
-    rows = [(1, "111", {"title": "A", "price": 95, "market": 100}), (2, "222", {"title": "B", "price": 86, "market": 100}),
-            (3, "333", {"title": "C", "price": 95, "market": 100, "watcher_offer_at": "2026-11-25"}),
-            (4, "444", {"title": "D", "price": 40}), (5, "555", {"title": "E", "price": 95, "market": 100})]
-    import unittest.mock as um
-    with um.patch.object(listing.db, "setting", lambda k, d=None: {"buy_pct": 80, "min_profit_pct": 5,
-                                                                   "sell_fee_pct": 0}.get(k, d)):
-        plan = listing.offer_plan(["111", "222", "333", "444"], rows, 5, today=date(2026, 11, 27))
-    by = {p["id"]: p for p in plan}
-    assert set(by) == {1, 2, 3, 4}                                  # 5 has no watchers
-    assert by[1]["send"] and by[1]["offer"] == 90.25
-    assert not by[2]["send"] and "floor" in by[2]["why"]            # 86 - 5 % = 81.70 < 84
-    assert not by[3]["send"] and "week" in by[3]["why"]
-    assert not by[4]["send"] and "no market" in by[4]["why"]
-    young = {"price": 95, "profit_floor": 50, "posted_at": "2026-11-22"}            # listed 5 days ago
-    old = {"price": 95, "profit_floor": 50, "_created": "2026-11-20 09:00:00"}      # 7 days, no posted_at
-    p = {x["id"]: x for x in listing.offer_plan(["7", "8"], [(7, "7", young), (8, "8", old)], 5, today=date(2026, 11, 27))}
-    assert not p[7]["send"] and "unsold for a week" in p[7]["why"]
-    assert p[8]["send"] and p[8]["offer"] == 90.25
 
 
 def test_thank_plan():
@@ -1275,12 +1255,25 @@ def test_shop_stats():
     assert listing.shop_stats([])["avg_days"] is None
 
 
-def test_offer_groups():
-    import importlib
-    lp = importlib.import_module("ui.list_page")
-    plan = [{"send": True}, {"send": False, "why": "offered 2026-12-05"}, {"send": False, "why": "no watchers"}]
-    ready, waiting, blocked = lp.offer_groups(plan)
-    assert (ready, waiting, blocked) == ([plan[0]], [plan[1]], [plan[2]])
+def test_markdown_plan():
+    from datetime import date
+    from core import listing
+    today = date(2026, 12, 11)
+    rows = [(1, "11", {"title": "A", "price": 10.0, "posted_at": "2026-12-01"}),              # 10 days, never marked down
+            (2, "22", {"title": "B", "price": 10.0, "posted_at": "2026-12-08"}),              # 3 days: not yet
+            (3, "33", {"title": "C", "price": 9.5, "md_step": 1, "md_at": "2026-12-04"}),     # second cut due
+            (4, "44", {"title": "D", "price": 9.03, "md_step": 2, "md_at": "2026-12-04"}),    # offer 5 %, has watchers
+            (5, "55", {"title": "E", "price": 9.03, "md_step": 3, "md_at": "2026-12-04"}),    # offer 10 %, no watchers
+            (6, "66", {"title": "F", "price": 9.03, "md_step": 7, "md_at": "2026-12-04"}),    # weeks later: still 10 %
+            (7, "77", {"title": "G", "price": 1.0, "md_step": 0, "posted_at": "2026-12-01"})]  # can't go under 0.99
+    p = {x["id"]: x for x in listing.markdown_plan(rows, ["44", "66"], today)}
+    assert (p[1]["due"], p[1]["kind"], p[1]["new"]) == (True, "cut", 9.5)
+    assert not p[2]["due"] and p[2]["due_on"] == "2026-12-15"
+    assert (p[3]["kind"], p[3]["new"]) == ("cut", 9.03)
+    assert (p[4]["kind"], p[4]["pct"], p[4]["why"]) == ("offer", 5, "")
+    assert (p[5]["kind"], p[5]["pct"]) == ("offer", 10) and "no watchers" in p[5]["why"]
+    assert (p[6]["kind"], p[6]["pct"], p[6]["why"]) == ("offer", 10, "")
+    assert p[7]["new"] == 0.99 and "lowest" in p[7]["why"]
 
 
 def test_scan_split_leaves_photos_alone():
@@ -1419,6 +1412,16 @@ def test_card_fit_select_straddle():
     # one lone card: two boxes half on it and half on background never replace it
     lone, l2, r2 = (150, 100, 0, 5.0, 0.98), (90, 100, 0, 25.0, 0.5), (210, 100, 0, 26.0, 0.45)
     assert [c[0] for c in card_fit.select([lone, l2, r2], W, H)] == [150]
+
+
+def test_skyridge_h_numbers():
+    from core import vision
+    h32 = {"id": "ecard3-H32", "localId": "H32", "set": {"id": "ecard3", "cardCount": {"official": 144}}}
+    r35 = {"id": "ecard3-35", "localId": "35", "set": {"id": "ecard3", "cardCount": {"official": 144}}}
+    assert vision.printed_full(h32) == "H32/H32" and vision.printed_full(r35) == "35/144"
+    best, _ = vision.pick_card([r35, h32], ["1304H32"])          # debris glued in front of the H number
+    assert best and best["id"] == "ecard3-H32"
+    assert vision.number_similarity("x 148 y", "48") == 0.0     # a bare digits number still needs the whole word
 
 
 if __name__ == "__main__":

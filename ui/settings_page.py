@@ -150,18 +150,18 @@ def page():
     with st.container(border=True):
         st.markdown("**Selling fast without losing money**")
         st.caption("Your profit floor = what a card cost you (Inventory), or your buy % of market, plus your minimum "
-                   "profit. Prices, stale-listing suggestions, Best Offer auto-accept/decline and watcher offers "
-                   "never go under it.")
-        f1, f2, f3, f4 = st.columns(4)
+                   "profit. Prices, stale-listing suggestions and Best Offer auto-accept/decline never go under "
+                   "it. The weekly price drops and offers don't look at it.")
+        f1, f2, f4 = st.columns(3)
         for col, key, label, lo, hi in ((f1, "buy_pct", "You buy at % of market", 10.0, 100.0),
-                                        (f2, "min_profit_pct", "Minimum profit %", 0.0, 100.0),
-                                        (f3, "watcher_offer_pct", "Watcher offer % off", 5.0, 50.0)):
+                                        (f2, "min_profit_pct", "Minimum profit %", 0.0, 100.0)):
             v = col.number_input(label, lo, hi, float(db.setting(key)), 1.0, key=f"set_{key}")
             if v != float(db.setting(key)):
                 db.set_setting(key, v)
-        auto = f4.toggle("Send watcher offers daily", bool(db.setting("watcher_offers_auto")),
-                         help="The daily refresh sends floor-safe offers to watchers by itself once a card has been "
-                              "listed a week without selling, then at most once a week. Off: you press Send on List cards.")
+        auto = f4.toggle("Weekly price drops & offers", bool(db.setting("watcher_offers_auto")),
+                         help="Each morning, a listing unsold for a week gets its eBay price lowered 5 %, after two weeks "
+                              "another 5 %, after three weeks watchers get an offer 5 % off, after four weeks 10 % off, "
+                              "then 10 % off every week. Off: nothing happens by itself; List cards has a button.")
         if auto != bool(db.setting("watcher_offers_auto")):
             db.set_setting("watcher_offers_auto", auto)
         t1, t2 = st.columns(2)
@@ -246,6 +246,34 @@ def page():
         if st.button("Test Marketplace Insights access"):
             ok, msg = prices.test_insights()
             (st.success if ok else st.warning)(msg)
+    learned = db.setting("learned_cutoffs")
+    with st.expander("Learned from your posts: condition and holo type"):
+        st.caption("Each card you post is a lesson: the photos the app measured, and the condition and printing you "
+                   "settled on. The daily refresh re-fits the cut-offs from them; a cut-off only moves once it agrees "
+                   "with you on 2+ more cards, with 8+ cards on each side.")
+        if not learned:
+            st.write("Not run yet: it runs with the daily refresh.")
+        else:
+            c, r, cut = learned["report"]["condition"], learned["report"], learned["cutoffs"]
+            st.markdown(
+                f"**Condition** (NM or played, from the back's border): {c['now_right']} of {c['cards']} posted cards "
+                f"called as you posted them (hand-set cut-offs: {c['hand_set_right']}). Whitening from "
+                f"{cut['WEAR_LP']:.1%} of the edge or chips from {cut['CHIPS_LP']:g} make it LP. "
+                f"MP and worse stay yours to set ({c['worse_than_lp']} posted so far).\n\n"
+                f"**Printing** (non holo, holo, reverse holo, for cards printed more than one way): "
+                f"{r['printing_right_now']} of {r['printing_cards']} called as you posted them "
+                f"(the first calls got {r['printing_first_call_right']}). Reverse holo from text-box glitter "
+                f"{cut['REVERSE_AT']:g}, holo from picture glitter {cut['HOLO_AT']:g}."
+                + (" Sets where the photo has misled, so your usual printing is used: "
+                   + ", ".join(f"{k}: {v}" for k, v in r["sets_off"].items()) if r["sets_off"] else "")
+                + f"\n\nLast run {learned['at'][:16].replace('T', ' ')} UTC.")
+            if c["missed"]:
+                st.caption("Still called differently from you: " + "; ".join(
+                    f"{n} (you: {k}, whitening {e:.1%}, chips {ch if ch is not None else '-'})" for n, k, e, ch in c["missed"]))
+        if st.button("Learn now"):
+            from core import learn
+            with st.spinner("Measuring new posted cards..."):
+                st.success(learn.run())
     st.caption("Card reading: OCR on this computer; " + (
         f"Claude double-checks only cards it isn't sure of. Claude spend so far about "
         f"${vision.claude_spent():.2f} of a ${vision.claude_budget():.0f} cap (estimated on the high side)."

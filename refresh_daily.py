@@ -54,10 +54,10 @@ def main():
     from core import labels, listing, sheet
     if db.setting("watcher_offers_auto") and os.environ.get("EBAY_REFRESH_TOKEN"):
         try:
-            _, sent, errs = listing.watcher_offers(send=True)
-            print(f"watcher offers sent: {sent}" + (f"; errors: {errs}" if errs else ""), file=sys.stderr)
+            _, done, errs = listing.markdowns(send=True)
+            print(f"weekly price drops / offers done: {done}" + (f"; errors: {errs}" if errs else ""), file=sys.stderr)
         except Exception as e:
-            print(f"watcher offers: {e}", file=sys.stderr)
+            print(f"weekly price drops / offers: {e}", file=sys.stderr)
     if db.setting("thank_buyers_auto") and os.environ.get("EBAY_REFRESH_TOKEN"):
         try:
             _, sent, errs = listing.thank_buyers(send=True)
@@ -70,6 +70,11 @@ def main():
         except Exception as e:
             print(f"labels: {e}", file=sys.stderr)
     print(sheet.sync_quiet() or "spreadsheet sync off", file=sys.stderr)
+    try:
+        from core import learn
+        print(learn.run(), file=sys.stderr)
+    except Exception as e:
+        print(f"learning from posts: {e}", file=sys.stderr)
     print(f"cards refreshed {totals.pop('cards')}/{len(plan)}"
           + (" (stopped at this job's share of the Browse budget; the rest go first tomorrow)" if totals.pop("stopped") else "")
           + f"; listings checked -> {totals or 'nothing to check yet'}; calls used {prices.calls_today() - before}")

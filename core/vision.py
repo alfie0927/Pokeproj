@@ -813,9 +813,16 @@ def printed_full(c):
     """The number as printed: '199/165', gallery cards 'TG03/TG30', 'GG34/GG70'; promos just the id."""
     local, total = c.get("localId") or "", ((c.get("set") or {}).get("cardCount") or {}).get("official")
     m = re.match(r"^([A-Za-z]*)(\d+)$", local)
-    if not (m and total) or ((c.get("set") or {}).get("id") or "").endswith("p"):   # promo sets: bare 'SM210'
+    sid = (c.get("set") or {}).get("id") or ""
+    if not (m and total) or sid.endswith("p"):   # promo sets: bare 'SM210'
         return local
+    if m[1] and (sid, m[1].upper()) in SERIES:   # a holo series counted on its own: Skyridge 'H32/H32'
+        total = SERIES[(sid, m[1].upper())]
     return f"{local}/{m[1]}{total}" if m[1] else f"{local}/{total}"
+
+
+# Sets whose lettered cards are numbered as their own series, not out of the set's count
+SERIES = {("ecard2", "H"): 32, ("ecard3", "H"): 32}   # Aquapolis and Skyridge holos H1-H32
 
 
 def _canon(s):
@@ -832,7 +839,12 @@ def number_similarity(read, printed):
     if "/" not in p and len(p) < 5:
         bare = lambda s: s.lstrip("0") or "0"
         words = re.findall(r"[A-Z0-9]+", re.sub(r"[+×X-]\d+", " ", read.upper()))   # not damage '+10' / '×2' / '-20'
-        return 1.0 if len(p) >= 2 and any(bare(_canon(w)) == bare(p) for w in words) else 0.0
+        # a lettered number ('H32', 'TG05') also counts after digits glued in front ('1304H32', '2H32'); not after
+        # letters, which are a neighbouring word run in ('bonGrphisXY04')
+        lettered = len(p) >= 3 and p[0].isalpha()
+        glued = lambda w: _canon(w).endswith(p) and w[:len(w) - len(p)].isdigit()
+        return 1.0 if len(p) >= 2 and any(bare(_canon(w)) == bare(p) or (lettered and glued(w))
+                                          for w in words) else 0.0
     n = len(p)
     return max(SequenceMatcher(None, r[i:i + n], p).ratio() for i in range(max(1, len(r) - n + 1)))
 
@@ -1131,6 +1143,9 @@ def art_pick(card, cands, margin=0.08, min_top=0.5):
 
 FOIL_ART, FOIL_BODY = (0.12, 0.50, 0.09, 0.91), (0.56, 0.86, 0.07, 0.93)   # picture window; text box below it
 REVERSE_AT = 2.3   # text-box glitter above the catalogue picture's: reverse holos 2.4-4.5, plain bodies 0.3-2.1
+HOLO_AT = 1.2      # picture-window colour glitter above the catalogue picture's: holo
+SETS_OFF = {}      # set id -> the printing you post from it, where the glitter has been wrong more than right
+# (all of these, and WEAR_LP / CHIPS_LP, are re-fitted from your posted cards by core/learn.py once it has enough)
 
 
 def _glitter(img, box):
@@ -1159,28 +1174,39 @@ def foil_variant(front_path, card):
     """('normal' / 'holo' / 'reverse_holo', checked_from_photo) for the picked catalogue card. Only printings the
     catalogue lists are possible; when there's more than one, the photo decides: a reverse holo's foil covers the text
     box (the catalogue picture shows it plain), a holo's covers the picture."""
-    import cv2
-    import numpy as np
-    from . import catalog
-    v = card.get("variants") or {}
-    opts = [k for k, on in (("normal", v.get("normal")), ("holo", v.get("holo")), ("reverse_holo", v.get("reverse"))) if on]
+    opts = foil_options(card)
     if len(opts) <= 1:
         return (opts[0] if opts else "normal"), False
+    if SETS_OFF.get((card.get("set") or {}).get("id")) in opts:
+        return SETS_OFF[card["set"]["id"]], True
     try:
-        a = np.asarray(ImageOps.exif_transpose(Image.open(front_path)).convert("RGB"))
-        q = card_quad(a)
-        img = warp_card(a, q, 630, 880) if q is not None else cv2.resize(a, (630, 880))
-        ref_art, ref_body = _ref_glitter(catalog.image(card))
+        body, art = foil_measure(front_path, card)
     except Exception:
         return opts[0], False
-    body = _glitter(img, FOIL_BODY)[0] - ref_body[0]
     if "reverse_holo" in opts and body >= REVERSE_AT:
         return "reverse_holo", True
     rest = [o for o in opts if o != "reverse_holo"]
     if len(rest) == 1:
         return rest[0], True
+    return ("holo" if art > HOLO_AT else "normal"), True
+
+
+def foil_options(card):
+    v = card.get("variants") or {}
+    return [k for k, on in (("normal", v.get("normal")), ("holo", v.get("holo")), ("reverse_holo", v.get("reverse"))) if on]
+
+
+def foil_measure(front_path, card):
+    """(text-box glitter, picture colour glitter), each above the catalogue picture's, for a front photo."""
+    import cv2
+    import numpy as np
+    from . import catalog
+    a = np.asarray(ImageOps.exif_transpose(Image.open(front_path)).convert("RGB"))
+    q = card_quad(a)
+    img = warp_card(a, q, 630, 880) if q is not None else cv2.resize(a, (630, 880))
+    ref_art, ref_body = _ref_glitter(catalog.image(card))
     art = _glitter(img, FOIL_ART)
-    return ("holo" if (art[1] + art[2]) - (ref_art[1] + ref_art[2]) > 1.2 else "normal"), True
+    return _glitter(img, FOIL_BODY)[0] - ref_body[0], (art[1] + art[2]) - (ref_art[1] + ref_art[2])
 
 
 def check_pick(card, pick, lang, name, reads):

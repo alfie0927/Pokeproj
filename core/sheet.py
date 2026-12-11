@@ -67,10 +67,13 @@ def card_label(d):
 
 
 def items():
-    """[{sku, name, listing, sold, gross, add}] for every card this app posted (live or ended). sold = net £."""
+    """[{sku, name, listing, sold, gross, add}] for every card this app posted that is live or sold. sold = net £.
+    A listing taken down unsold is left out: it never gets a row (or a price update) in the sheet again."""
     out = []
-    for r in db.q("SELECT id, data_json FROM drafts WHERE status IN ('posted', 'ended') AND listing_id IS NOT NULL"):
+    for r in db.q("SELECT id, status, data_json FROM drafts WHERE status IN ('posted', 'ended') AND listing_id IS NOT NULL"):
         d = json.loads(r["data_json"])
+        if r["status"] == "ended" and d.get("sold_net") is None:
+            continue
         auto = card_label({**d, "title": None}) if d.get("name") and d.get("number") else None
         out.append({"sku": f"PP-{r['id']}", "name": card_label(d), "auto": auto, "listing": d.get("price"),
                     "sold": d.get("sold_net"), "gross": d.get("sold_gross"), "add": bool(d.get("to_sheet"))})

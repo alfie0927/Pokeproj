@@ -447,6 +447,8 @@ def details_changed(did, reprice=False, status=None, wkey=None, field=None):
                  number=catalog.printed_number(cc), rarity=string.capwords(cc.get("rarity") or ""),
                  set_name=cc["set"]["name"] if d["language"] == "en" else d["set_name"])
         if d.get("variant") != "first_edition" and not d.get("graded"):
+            from core import learn
+            learn.apply()
             d["variant"], d["variant_shown"] = vision.foil_variant(row["front_path"], cc)
     if auto_title:
         d["title"] = listing.title_for(d)
@@ -734,66 +736,47 @@ def sold_section():
                                    for k in ("Listed at £", "Sold for £", "You got £", "Paid £", "Profit £")}})
 
 
-def offer_groups(plan):
-    """Pure. Watcher-offer plan -> (ready, waiting, blocked) with plain reasons for the ones that can't go."""
-    ready = [p for p in plan if p["send"]]
-    waiting = [p for p in plan if not p["send"] and str(p.get("why", "")).startswith("offered")]
-    blocked = [p for p in plan if not p["send"] and p not in waiting]
-    return ready, waiting, blocked
+STEP_NAME = {("cut", 5): "Lower price 5 %", ("offer", 5): "Offer watchers 5 % off", ("offer", 10): "Offer watchers 10 % off"}
 
 
 def watcher_offer_box():
-    """Offers to people watching your listings: eBay's own way to sell faster, never under the floor."""
-    pct = float(db.setting("watcher_offer_pct"))
+    """The weekly markdown on unsold listings: price -5 %, -5 %, then watcher offers 5 % and 10 % off every week."""
     with st.container(border=True):
-        st.markdown("**Offers to watchers**")
+        st.markdown("**Weekly price drops and offers**")
         try:
-            plan = _offer_plan()
+            plan = _markdown_plan()
         except Exception as e:
             st.caption(f"Couldn't ask eBay which listings have watchers: {e}")
             return
-        ready, waiting, blocked = offer_groups(plan)
-        st.caption(f"People watching a listing can be sent an offer: {pct:g} % off for 2 days (Settings), only if "
-                   "that stays at or above your profit floor, and once a week per listing. Watchers are usually the "
-                   "quickest buyers.")
-        tiles([("Ready to send", len(ready), "offers that keep your profit", bool(ready)),
-               ("Already offered", len(waiting), "waiting a week before the next"),
-               ("Can't send", len(blocked), "would go under your floor, or no market price")])
-        money_cols = {k: st.column_config.NumberColumn(format="£%.2f") for k in ("Price £", "Offer £", "Floor £")}
-        if ready:
-            st.markdown(f"**Ready to send ({len(ready)})**")
-            st.dataframe(pd.DataFrame([{"#": p["id"], "Card": p["title"], "Price £": p["price"], "Offer £": p["offer"],
-                                        "Floor £": p["floor"]} for p in ready]),
-                         hide_index=True, width="stretch", column_config=money_cols)
+        due = [p for p in plan if p["due"]]
+        st.caption("A listing that hasn't sold after a week has its price lowered 5 %, after two weeks another 5 %; "
+                   "after three weeks its watchers are sent an offer 5 % off, after four weeks 10 % off, then 10 % off "
+                   "every week. This runs by itself each morning (Settings), whatever the profit floor.")
+        tiles([("Due now", len(due), "steps waiting for the next run or the button", bool(due)),
+               ("Price drops due", sum(p["kind"] == "cut" for p in due), "lowered 5 % on eBay"),
+               ("Offers due", sum(p["kind"] == "offer" and not p["why"] for p in due), "to watchers")])
+        money = {k: st.column_config.NumberColumn(format="£%.2f") for k in ("Price £", "New price / offer £")}
+        rows = lambda ps: pd.DataFrame([{"#": p["id"], "Card": p["title"], "Price £": p["price"],
+                                         "Next step": STEP_NAME[(p["kind"], p["pct"])], "New price / offer £": p["new"],
+                                         "Due": p["due_on"], "Note": p["why"]} for p in ps])
+        if due:
+            st.dataframe(rows(due), hide_index=True, width="stretch", column_config=money)
         else:
-            st.caption("Nothing to send right now.")
-        if st.button(f"Send {len(ready)} offer(s) to watchers", disabled=not ready, type="primary",
-                     help="Buyers watching these listings get a message with the offer price."):
-            _, sent, errors = listing.watcher_offers(send=True)
-            _offer_plan.clear()
-            if sent:
-                st.success(f"Sent {sent} offer(s)")
+            st.caption("Nothing due today.")
+        if st.button(f"Do the {len(due)} due step(s) now", disabled=not due, type="primary",
+                     help="Lowers those prices on eBay and sends the offers now instead of waiting for the morning run."):
+            _, done, errors = listing.markdowns(send=True)
+            _markdown_plan.clear()
+            if done:
+                st.success(f"Done {done} step(s)")
             for e in errors:
                 st.error(e)
-        if waiting:
-            with st.expander(f"Already offered ({len(waiting)}): next offer possible a week later"):
-                st.dataframe(pd.DataFrame([{"#": p["id"], "Card": p["title"], "Price £": p["price"],
-                                            "Offered on": p["why"].split()[1].rstrip(","),
-                                            "Next offer from": (datetime.date.fromisoformat(p["why"].split()[1].rstrip(","))
-                                                                + datetime.timedelta(days=7)).isoformat()}
-                                           for p in waiting]),
-                             hide_index=True, width="stretch", column_config=money_cols)
-        if blocked:
-            with st.expander(f"Can't send ({len(blocked)})"):
-                st.dataframe(pd.DataFrame([{"#": p["id"], "Card": p["title"], "Price £": p["price"],
-                                            "Offer would be £": p["offer"], "Floor £": p["floor"],
-                                            "Why": "Offer would be under your profit floor" if "floor £" in p["why"]
-                                            else "No market price, so no safe floor to check against"
-                                            if "no market" in p["why"] else p["why"]} for p in blocked]),
-                             hide_index=True, width="stretch",
-                             column_config=money_cols | {"Offer would be £": st.column_config.NumberColumn(format="£%.2f")})
+        later = sorted((p for p in plan if not p["due"]), key=lambda p: p["due_on"])
+        if later:
+            with st.expander(f"Coming up ({len(later)})"):
+                st.dataframe(rows(later), hide_index=True, width="stretch", column_config=money)
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def _offer_plan():
-    return listing.watcher_offers(send=False)[0]
+def _markdown_plan():
+    return listing.markdowns(send=False)[0]
