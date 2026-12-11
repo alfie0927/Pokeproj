@@ -30,8 +30,16 @@ def claude_spent():
     return float(db.setting("claude_spend_usd", 0) or 0)
 
 
+_charge_lock = __import__("threading").Lock()
+
+
 def _charge(model, usage):
     """Adds one call's cost to the running total in the settings table."""
+    with _charge_lock:
+        _charge_locked(model, usage)
+
+
+def _charge_locked(model, usage):
     from . import db
     i, o = next((p for m, p in PRICE.items() if str(model).startswith(m)), PRICE["claude-opus-5-5"])
     tok_in = usage.input_tokens + (getattr(usage, "cache_creation_input_tokens", 0) or 0) \
@@ -419,6 +427,52 @@ def photo_verdict(backs, whites, grade, declared):
     if grade and grade.condition and COND_ORDER.index(grade.condition) > COND_ORDER.index(declared):
         return None, grade.condition, notes
     return None, declared, notes
+
+
+class CropIssue(BaseModel):
+    image: int          # the number given before the picture
+    problem: str        # short, e.g. "top edge cut off", "grey strip down the left side"
+
+
+class CropCheck(BaseModel):
+    bad: list[CropIssue]
+
+
+CROP_SYSTEM = """You check cards cut out of flatbed scans of Pokemon cards (or similar trading cards), before they are
+listed for sale. A good cut shows the WHOLE card, straight, with all four edges and rounded corners inside the picture
+and only a thin even black border around it (that border is added on purpose: it is fine).
+List only the pictures that are wrong: part of the card cut off (an edge, a corner, the top text, the bottom
+number), grey or coloured scanner background showing beside the card, a neighbouring card showing, a clearly tilted
+card, or no card at all. Picture size, glare, a sleeve, wear on the card itself and a card back (blue swirl) are all
+fine. When unsure, don't list it."""
+
+
+def check_crops(images, client=None, per_call=10):
+    """Claude looks at cut-out cards (BGR arrays or PIL images), per_call to a request, at 600 px tall (about $0.001
+    each on Sonnet). Returns {index: problem} for the ones that look wrong; {} when every crop is fine."""
+    import anthropic
+    client = client or anthropic.Anthropic()
+    def batch(start):
+        content = []
+        for k, im in enumerate(images[start:start + per_call]):
+            if not isinstance(im, Image.Image):
+                im = Image.fromarray(im[:, :, ::-1])
+            im = im.copy(); im.thumbnail((600, 600))
+            content += [{"type": "text", "text": f"Picture {k + 1}:"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                     "data": _jpeg_b64(im, 600)}}]
+        content.append({"type": "text", "text": "Which of these cut-outs are wrong?"})
+        resp = client.messages.parse(model=MODEL, max_tokens=1500, system=CROP_SYSTEM, output_format=CropCheck,
+                                     output_config={"effort": "low"}, messages=[{"role": "user", "content": content}])
+        _charge(resp.model, resp.usage)
+        return {start + b.image - 1: b.problem for b in (resp.parsed_output.bad if resp.parsed_output else [])
+                if 1 <= b.image <= per_call and start + b.image - 1 < len(images)}
+    from concurrent.futures import ThreadPoolExecutor
+    out = {}
+    with ThreadPoolExecutor(4) as ex:
+        for part in ex.map(batch, range(0, len(images), per_call)):
+            out.update(part)
+    return out
 
 
 def grade_photos(images, client=None):

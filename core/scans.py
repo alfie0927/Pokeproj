@@ -93,7 +93,7 @@ def crop_sheets(sheets):
         return [], []
     if any(re.search(r"\d{3,}", lab) for lab, _ in sheets):   # scanner numbering (IMG_..._0001): that's the order
         sheets = sorted(sheets, key=lambda s: _natural(s[0]))
-    out, notes = [], []
+    out, notes, cuts = [], [], []
     if len(sheets) % 2:
         notes.append(f"{sheets[-1][0]}: no partner page (fronts and backs come as two pages), left out")
     png = lambda im: cv2.imencode(".png", im)[1].tobytes()
@@ -111,7 +111,33 @@ def crop_sheets(sheets):
                 continue
             for k, (f, b) in enumerate(zip(ca, cb), 1):
                 out.append((f"{la} card {k}", png(f), png(b)))
+                cuts += [f, b]
+    notes += check_cuts(out, cuts)
     return out, notes
+
+
+CROP_FLAGS = {}   # md5 of a front PNG -> what Claude saw wrong with that card's cut; read by listing.import_pairs
+
+
+def check_cuts(out, cuts):
+    """Claude (Sonnet, only with a key and under the spend cap) looks over every cut front and back. A bad one gets a
+    note here and a warning on its draft. Any API error: no check, one note, never blocks the upload."""
+    from . import vision
+    import hashlib
+    if not cuts or not vision.claude_ok():
+        return []
+    try:
+        bad = vision.check_crops(cuts)
+    except Exception as e:
+        return [f"Couldn't double-check the cut-outs ({type(e).__name__}); look over them before posting"]
+    notes = []
+    for i, problem in sorted(bad.items()):
+        label, front = out[i // 2][0], out[i // 2][1]
+        msg = f"{'front' if i % 2 == 0 else 'back'}: {problem}"
+        key = hashlib.md5(front).hexdigest()
+        CROP_FLAGS[key] = (CROP_FLAGS.get(key, "") + "; " if key in CROP_FLAGS else "") + msg
+        notes.append(f"{label}: the cut-out looks wrong ({msg}). Check it, or add that card as single photos")
+    return notes
 
 
 def split_uploads(named):

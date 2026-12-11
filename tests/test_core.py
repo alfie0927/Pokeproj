@@ -1366,8 +1366,30 @@ def test_card_fit_tilted_touching():
         assert np.hypot(want[0] - c[0], want[1] - c[1]) < 4, (c, want)
 
 
+def test_crop_check_flags():
+    from core import scans, listing, vision
+    out = [("p1 card 1", b"f1", b"b1"), ("p1 card 2", b"f2", b"b2")]
+    old_ok, old_check = vision.claude_ok, vision.check_crops
+    try:
+        vision.claude_ok = lambda: True
+        vision.check_crops = lambda cuts: {3: "top cut off"}       # card 2's back
+        notes = scans.check_cuts(out, ["a", "b", "c", "d"])
+        assert len(notes) == 1 and "p1 card 2" in notes[0] and "back: top cut off" in notes[0]
+        import hashlib
+        assert scans.CROP_FLAGS[hashlib.md5(b"f2").hexdigest()] == "back: top cut off"
+        vision.check_crops = lambda cuts: (_ for _ in ()).throw(RuntimeError("down"))
+        assert "Couldn't double-check" in scans.check_cuts(out, ["a"])[0]   # an API error never blocks
+        vision.claude_ok = lambda: False
+        assert scans.check_cuts(out, ["a"]) == []
+    finally:
+        vision.claude_ok, vision.check_crops = old_ok, old_check
+        scans.CROP_FLAGS.clear()
+
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
             fn()
             print("ok", name)
+

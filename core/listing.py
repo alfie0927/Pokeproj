@@ -278,9 +278,13 @@ def import_pairs(pairs, strategy, pct, to_sheet=False, card=None, inventory_id=N
     or (filename, bytes). Saves the photos, reads + prices each card (4 at a time) and stores it as 'draft', or
     'failed' with the error. progress(done, total) after each card. Returns ({"ok", "pick", "fail"}, [draft ids])."""
     UPLOADS.mkdir(parents=True, exist_ok=True)
-    jobs = []
+    jobs, crop_flags = [], {}
+    from .scans import CROP_FLAGS
     for f, b in pairs:
         did = save_new("", "")
+        if isinstance(f, tuple) and CROP_FLAGS:
+            import hashlib
+            crop_flags[did] = CROP_FLAGS.get(hashlib.md5(f[1]).hexdigest())
         try:
             paths = [_store(did, side, src) for side, src in (("front", f), ("back", b))]
         except Exception as e:
@@ -299,6 +303,8 @@ def import_pairs(pairs, strategy, pct, to_sheet=False, card=None, inventory_id=N
             try:
                 d = fut.result()
                 d["to_sheet"] = bool(to_sheet)
+                if crop_flags.get(did):
+                    d["warnings"] = d.get("warnings", []) + [f"Crop check: {crop_flags[did]}. Check the photo"]
                 if inventory_id:
                     from . import inventory
                     d["inventory_id"] = inventory_id
