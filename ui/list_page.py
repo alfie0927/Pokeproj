@@ -32,7 +32,8 @@ def page():
            ("Sold", s["sold"], f"{s['sold30']} in the last 30 days"),
            ("Revenue", money(s["gross"]), f"{money(s['gross30'])} in the last 30 days (sale prices)"),
            ("You got", money(s["net"]), f"{money(s['net30'])} in the last 30 days, after fees and posting"),
-           ("Avg time to sell", f"{s['avg_days']:g} days" if s["avg_days"] is not None else "—", "from listing to sale")])
+           ("Avg time to sell", f"{s['avg_days']:g} days" if s["avg_days"] is not None else "—", "from listing to sale"),
+           ("Refunded", money(s["refunded30"]), f"{s['refunds30']} refund(s) in the last 30 days", bool(s["refunds30"]))])
     upload_panel()
     review()
     live_listings()
@@ -72,12 +73,17 @@ def upload_panel():
                                  accept_multiple_files=True,
                                  key=f"up{st.session_state.up_n}")
         c1, c2 = st.columns([3, 1])
-        strategies = {"lowest": "X% below cheapest same-condition listing (sells fastest)",
-                      "market": "X% below market value"}
+        strategies = {"market": "Start at a % of market value (then the weekly steps)",
+                      "lowest": "X% below cheapest same-condition listing"}
         cur = db.setting("strategy")
         strategy = c1.radio("Pricing", list(strategies), format_func=strategies.get, horizontal=True,
                             index=list(strategies).index(cur) if cur in strategies else 0)
-        pct = c2.number_input("X %", 0.0, 90.0, float(db.setting("pct_below")), 1.0)
+        if strategy == "market":
+            pct = 100 - c2.number_input("Start at % of market", 50.0, 200.0, float(db.setting("start_pct")), 5.0,
+                                        help="100 = market, 110 = 10 % above. After a week unsold it's set to market, "
+                                             "then lowered 5 % a week twice, then watchers get offers (Settings).")
+        else:
+            pct = c2.number_input("X %", 0.0, 90.0, float(db.setting("pct_below")), 1.0)
         to_sheet = st.checkbox("Add to spreadsheet", bool(db.setting("sheet_add")), key="sheet_add_box",
                                on_change=lambda: _sheet_all(st.session_state.sheet_add_box),
                                help="Ticks every draft below and every card you add next: each gets its own new "
@@ -297,7 +303,8 @@ def review():
 def save_grid(changed):
     """Save the edited rows. True when a saved draft now differs from what the table shows (a condition change
     re-priced it): the table must then be rebuilt, or the old edits shown would be saved again."""
-    strategy, pct = db.setting("strategy"), db.setting("pct_below")
+    strategy = db.setting("strategy")
+    pct = listing.default_pct(strategy)
     rebuild = False
     for r, d, e in changed:
         cond = e["Condition"] if e["Condition"] in CONDITIONS else d.get("condition")
@@ -453,7 +460,8 @@ def details_changed(did, reprice=False, status=None, wkey=None, field=None):
     if auto_title:
         d["title"] = listing.title_for(d)
     if listing.needs_reprice(old_price, price, changed_card, changed_cond or changed_own or changed_stamp, reprice):
-        listing.price_draft(d, d.get("strategy") or db.setting("strategy"), db.setting("pct_below"))
+        strat = d.get("strategy") or db.setting("strategy")
+        listing.price_draft(d, strat, listing.default_pct(strat))
     d["aspects"] = listing.aspects_for(d)
     listing.save(did, d, status or row["status"])
     for key in [x for x in ss if str(x).startswith(f"dd{did}_")]:
@@ -599,7 +607,9 @@ def live_listings():
         posted = db.q("SELECT * FROM drafts WHERE status='posted' ORDER BY id DESC")
     else:
         h2.caption("Prices are the ones actually on eBay, including changes made in Seller Hub.")
-    pct, stale_days = float(db.setting("pct_below")), int(db.setting("stale_days"))
+    stale_days, above = int(db.setting("stale_days")), float(db.setting("start_pct")) / 100 + 0.05
+    pct = 0.0   # suggestions: market value (where the weekly steps take a listing after its first week)
+    traffic = (db.setting("traffic") or {}).get("by_listing") or {}
     fill = st.session_state.pop("live_fill", False)
     rows, current, today = [], {}, datetime.date.today()
     for p in posted:
@@ -611,7 +621,8 @@ def live_listings():
         listed = (d.get("posted_at") or p["created_at"] or "")[:10]
         days = (today - datetime.date.fromisoformat(listed)).days if listed else 0
         floor = d.get("profit_floor") or listing.profit_floor(d.get("market") or mkt, listing.cost_of(d))
-        need, new = listing.stale_check(price, mkt, days, stale_days, pct, floor)
+        need, new = listing.stale_check(price, mkt, days, stale_days, pct, floor, above)
+        t = {**traffic.get(str(p["listing_id"]), {})}
         current[p["id"]] = price
         rows.append({"Photo": None, "#": p["id"], "Title": d.get("title"), "_front": p["front_path"],
                      "_find": (d.get("name"), d.get("number"), d.get("set_name"), d.get("condition"), d.get("grader")),
@@ -619,6 +630,8 @@ def live_listings():
                      "vs market": (price / mkt - 1) if mkt else None, "Floor £": floor,
                      "Suggested £": new or (max(sugg, floor or 0) if sugg else None),
                      "Needs": f"⚠ {need}" if need else "", "_new": new, "_why": need or "", "Days": days,
+                     "Seen": t.get("seen"), "Views": t.get("views"), "Watchers": t.get("watchers"),
+                     "Why unsold": traffic_flag(t, days),
                      "Added": listed, "Listing": ebay.listing_url(p["listing_id"])})
     flagged = [r for r in rows if r["Needs"]]
 
@@ -649,14 +662,16 @@ def live_listings():
                 st.session_state.live_v = st.session_state.get("live_v", 0) + 1
                 st.rerun()
     st.caption(f"**Market now** = median eBay sold price without postage for the card in its condition · "
-               f"**Suggested** = {pct:g} % below market (your default); for a flagged listing (more than 10 % above "
+               f"**Suggested** = market value; for a flagged listing (more than {above * 100 - 100:g} % above "
                f"market, or unsold after {stale_days} days) also at least 5 % below today's price · **Floor** = the "
-               "lowest price that still makes your minimum profit. Edit **Price £** and press Push to change it on eBay.")
+               "lowest price that still makes your minimum profit · **Seen / Views** = times shown in eBay search / "
+               "listing opened, last 30 days · **Why unsold**: *seen, not bought* points at the price, *hardly seen* at "
+               "the title or photo. Edit **Price £** and press Push to change it on eBay.")
     if not shown:
         st.caption("No live listings match.")
     df = pd.DataFrame([{k: v for k, v in r.items() if not k.startswith("_")} | {"Photo": data_uri(photo(r["_front"], 160))}
                        for r in shown], columns=[k for k in rows[0] if not k.startswith("_")])
-    for k in ("Market now", "vs market", "Floor £", "Suggested £"):
+    for k in ("Market now", "vs market", "Floor £", "Suggested £", "Seen", "Views", "Watchers"):
         df[k] = pd.to_numeric(df[k], errors="coerce")   # blank, not 'None', where there's no market price
     edited = st.data_editor(df, hide_index=True, key=f"live_editor_{st.session_state.get('live_v', 0)}", width="stretch",
                             row_height=64, height=min(64 * len(df) + 40, 720),
@@ -709,6 +724,7 @@ def sold_section():
                      "Paid £": cost, "Profit £": (d["sold_net"] - cost) if cost and d.get("sold_net") is not None else None,
                      "Days to sell": (datetime.date.fromisoformat(d["sold_at"][:10]) - datetime.date.fromisoformat(listed)).days
                      if listed and d.get("sold_at") else None,
+                     "What happened": d.get("note") or "",
                      "_find": (d.get("name"), d.get("number"), d.get("set_name"))})
     if not sold:
         return
@@ -736,11 +752,18 @@ def sold_section():
                                    for k in ("Listed at £", "Sold for £", "You got £", "Paid £", "Profit £")}})
 
 
-STEP_NAME = {("cut", 5): "Lower price 5 %", ("offer", 5): "Offer watchers 5 % off", ("offer", 10): "Offer watchers 10 % off"}
+def step_name(kind, pct):
+    return {"cut": f"Lower price {pct:g} %", "offer": f"Offer watchers {pct:g} % off",
+            "market": "Set to today's market" if pct == 100 else f"Set to {pct:g} % of today's market"}[kind]
+
+
+def traffic_flag(t, days):
+    from core import traffic
+    return traffic.flag(t, days) or ""
 
 
 def watcher_offer_box():
-    """The weekly markdown on unsold listings: price -5 %, -5 %, then watcher offers 5 % and 10 % off every week."""
+    """The weekly steps on unsold listings (listing.PLANS): price changes, then watcher offers."""
     with st.container(border=True):
         st.markdown("**Weekly price drops and offers**")
         try:
@@ -749,15 +772,17 @@ def watcher_offer_box():
             st.caption(f"Couldn't ask eBay which listings have watchers: {e}")
             return
         due = [p for p in plan if p["due"]]
-        st.caption("A listing that hasn't sold after a week has its price lowered 5 %, after two weeks another 5 %; "
-                   "after three weeks its watchers are sent an offer 5 % off, after four weeks 10 % off, then 10 % off "
-                   "every week. This runs by itself each morning (Settings), whatever the profit floor.")
+        st.caption("Cards listed from 15 Dec 2026 start at 100 % of market. Unsold after a week: set to that day's "
+                   "market; then 5 % lower after two weeks and again after three; from four weeks its watchers are "
+                   "sent an offer 5 % off every week. Cards listed before keep their schedule: 5 % lower after one "
+                   "and two weeks, watchers offered 5 % off after three, then 10 % off every week. This runs by itself "
+                   "each morning (Settings), whatever the profit floor.")
         tiles([("Due now", len(due), "steps waiting for the next run or the button", bool(due)),
-               ("Price drops due", sum(p["kind"] == "cut" for p in due), "lowered 5 % on eBay"),
+               ("Price changes due", sum(p["kind"] in ("cut", "market") for p in due), "on eBay"),
                ("Offers due", sum(p["kind"] == "offer" and not p["why"] for p in due), "to watchers")])
         money = {k: st.column_config.NumberColumn(format="£%.2f") for k in ("Price £", "New price / offer £")}
         rows = lambda ps: pd.DataFrame([{"#": p["id"], "Card": p["title"], "Price £": p["price"],
-                                         "Next step": STEP_NAME[(p["kind"], p["pct"])], "New price / offer £": p["new"],
+                                         "Next step": step_name(p["kind"], p["pct"]), "New price / offer £": p["new"],
                                          "Due": p["due_on"], "Note": p["why"]} for p in ps])
         if due:
             st.dataframe(rows(due), hide_index=True, width="stretch", column_config=money)
@@ -775,6 +800,53 @@ def watcher_offer_box():
         if later:
             with st.expander(f"Coming up ({len(later)})"):
                 st.dataframe(rows(later), hide_index=True, width="stretch", column_config=money)
+
+
+def after_sale_box():
+    """Buyer questions waiting, cards back with you after a cancelled or returned sale (relist), open returns and
+    not-received claims. Hidden when there's nothing."""
+    qs = (db.setting("questions") or {}).get("list") or []
+    back = listing.came_back()
+    cases = []
+    for r in db.q("SELECT id, data_json FROM drafts WHERE status IN ('posted', 'ended')"):
+        d = json.loads(r["data_json"])
+        if d.get("case"):
+            cases.append((r["id"], d))
+    if not (qs or back or cases):
+        st.success("Nothing needs you right now: no buyer questions waiting, no cards to relist, no open returns.")
+        return
+    with st.container():
+        if qs:
+            st.markdown(f"**{len(qs)} buyer question(s) waiting for an answer** · "
+                        "[Answer in eBay Messages ↗](https://mesg.ebay.co.uk/mesgweb/ViewMessages/0)")
+            st.dataframe(pd.DataFrame([{"Asked": q["at"][:10], "About": q["title"], "Question": q["body"][:300]}
+                                       for q in sorted(qs, key=lambda q: q["at"], reverse=True)]),
+                         hide_index=True, width="stretch")
+        if back:
+            st.markdown(f"**{len(back)} card(s) back with you, not on sale**: the order was cancelled before you "
+                        "posted it, or the buyer sent it back. Check you have the card (and its condition), then relist: "
+                        "the same eBay listing comes back at the price it had.")
+            for did, d in back:
+                c1, c2, c3 = st.columns([1, 6, 1.4])
+                c1.image(photo(db.q("SELECT front_path FROM drafts WHERE id=?", (did,))[0]["front_path"], 120))
+                c2.markdown(f"#{did} **{d.get('title')}** · £{float(d.get('price') or 0):.2f}  \n{d.get('note') or ''}"
+                            + (" · relists by itself tomorrow morning" if d["back"].get("relist") == "auto" else ""))
+                if c3.button("Relist", key=f"relist_{did}"):
+                    try:
+                        listing.relist(did)
+                        st.success(f"#{did} is back on eBay")
+                        sheet.sync_quiet()
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"#{did}: {e}")
+        if cases:
+            st.markdown(f"**{len(cases)} open return / claim(s)**: answer them on eBay before the date shown.")
+            st.dataframe(pd.DataFrame([{"#": did, "Card": d.get("title"), "Kind": d["case"]["kind"],
+                                        "State": d["case"]["state"], "Buyer wants £": d["case"]["amount"],
+                                        "Respond by": d["case"]["respond_by"]} for did, d in cases]),
+                         hide_index=True, width="stretch",
+                         column_config={"Buyer wants £": st.column_config.NumberColumn(format="£%.2f")})
+            st.link_button("Open returns and requests in eBay ↗", "https://www.ebay.co.uk/sh/ord/?filter=status:RETURNS_REQUESTS")
 
 
 @st.cache_data(ttl=600, show_spinner=False)

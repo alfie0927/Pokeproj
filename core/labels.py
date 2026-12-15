@@ -127,13 +127,22 @@ def start_background(interval=120):
         return _worker
 
     def loop():
+        n = 0
         while True:
-            if db.setting("label_auto") and os.environ.get("EBAY_REFRESH_TOKEN"):
+            signed_in = os.environ.get("EBAY_REFRESH_TOKEN") or db.setting("ebay_refresh_token")
+            if db.setting("label_auto") and signed_in:
                 try:
                     check()
                 except Exception as e:
                     db.set_setting("label_last", {"at": datetime.datetime.now().isoformat(timespec="seconds"),
                                                   "msg": f"failed: {e}"[:300]})
+            if signed_in and n % max(1, 900 // interval) == 0:   # buyer questions every ~15 minutes
+                try:
+                    from . import listing
+                    listing.check_questions()
+                except Exception:
+                    pass   # shown as stale in the app; the morning job reports errors
+            n += 1
             time.sleep(interval)
 
     _worker = threading.Thread(target=loop, daemon=True, name="labels")

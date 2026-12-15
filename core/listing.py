@@ -37,6 +37,14 @@ def target_price(strategy, pct, market, lowest_total, postage, floor=None):
     return price, strategy, warn
 
 
+def default_pct(strategy):
+    """The X % that target_price takes for a strategy, from Settings: 'market' starts new listings at start_pct %
+    of market (100 -> 0, i.e. at market), 'lowest' prices pct_below % under the cheapest listing."""
+    if strategy == "market":
+        return round(100 - float(db.setting("start_pct")), 2)
+    return float(db.setting("pct_below"))
+
+
 def priced(strategy, pct, market, lowest_total, floor=None):
     """target_price with the postage the price ends up on: letter below `tracked_over`, tracked from it up.
     If taking the dearer tracked postage off drops the price under the line, it stays letter just under it."""
@@ -415,14 +423,15 @@ def sync_live_prices():
     return changed
 
 
-def stale_check(price, market, days, stale_days, pct=5.0, floor=None):
+def stale_check(price, market, days, stale_days, pct=5.0, floor=None, above=1.10):
     """Pure. (reason, suggested price) for a live listing that needs a price change, or (None, None).
-    Under the profit floor -> up to the floor. Over 10 % above market -> the market strategy price; unsold for
+    Under the profit floor -> up to the floor. Over `above` × market (new listings start at start_pct, so the List page
+    passes 1.15) -> the market strategy price; unsold for
     stale_days -> also at least 5 % lower. A suggestion never goes under the floor: a stale listing already at the
     floor is flagged with no lower price (send its watchers an offer instead, or leave it)."""
     if floor and price < floor - 0.004:
         return "below your profit floor", floor
-    if market and price > market * 1.10:
+    if market and price > market * above:
         reason = "above market"
     elif days >= stale_days:
         reason = f"unsold {days} d"
@@ -440,9 +449,14 @@ def _safe(fn, *a):
         return None
 
 
-# Weekly markdown for a listing that hasn't sold, one step a week (your rule, whatever the profit floor):
-# week 1 and 2 the listed price drops 5 %, week 3 watchers get an offer 5 % off, week 4 and every week after 10 % off.
-STEPS = [("cut", 5), ("cut", 5), ("offer", 5), ("offer", 10)]
+# Weekly steps for a listing that hasn't sold, one a week, whatever the profit floor (your rules). Which list a
+# listing follows is stored on it (md_plan) when it's posted:
+#   1 (listed before 15 Dec 2026): -5 %, -5 %, watchers offered 5 % off, then 10 % off every week
+#   2 (listed from then on, starting at 100 % of market): set to 100 % of that day's market, -5 %, -5 %, then
+#     watchers offered 5 % off every week
+PLANS = {1: [("cut", 5), ("cut", 5), ("offer", 5), ("offer", 10)],
+         2: [("market", 100), ("cut", 5), ("cut", 5), ("offer", 5)]}
+STEPS = PLANS[1]
 MIN_PRICE = 0.99   # eBay UK's lowest fixed price
 
 
@@ -450,29 +464,49 @@ def markdown_plan(rows, watched, today=None):
     """Pure. rows: [(draft id, listing id, draft dict)] of live listings; watched: listing ids eBay says have watchers
     to offer to. Each listing's next step is due 7 days after its last one (the first 7 days after it was listed).
     Returns [{id, listing_id, title, price, step, kind, pct, new, due, due_on, why}]: new = the new listed price
-    (cut) or the offer price; why = why a due step does nothing on eBay ('' when it does)."""
+    (cut / market) or the offer price; why = why a due step does nothing on eBay ('' when it does). A 'market' step
+    here uses the market stored on the listing; markdowns() refreshes it first. No market at all: it lowers 5 %."""
     today = today or datetime.date.today()
     out = []
     for did, lid, d in rows:
+        steps = PLANS.get(int(d.get("md_plan") or 1), PLANS[1])
         step = int(d.get("md_step") or 0)
-        kind, pct = STEPS[min(step, len(STEPS) - 1)]
+        kind, pct = steps[min(step, len(steps) - 1)]
         since = (d.get("md_at") or d.get("posted_at") or d.get("_created") or today.isoformat())[:10]
         due_on = datetime.date.fromisoformat(since) + datetime.timedelta(days=7)
         price = float(d.get("price") or 0)
-        new = round(price * (1 - pct / 100), 2)
-        why = ("already at eBay's lowest price" if kind == "cut" and new < MIN_PRICE
+        if kind == "market":
+            new = round(float(d["market"]) * pct / 100, 2) if d.get("market") else round(price * 0.95, 2)
+        else:
+            new = round(price * (1 - pct / 100), 2)
+        why = ("already at eBay's lowest price" if kind in ("cut", "market") and new < MIN_PRICE
                else "no watchers to send an offer to" if kind == "offer" and str(lid) not in {str(x) for x in watched}
+               else "already at market" if kind == "market" and abs(new - price) < 0.005
                else "")
         out.append({"id": did, "listing_id": str(lid), "title": d.get("title"), "price": price, "step": step,
-                    "kind": kind, "pct": pct, "new": max(new, MIN_PRICE) if kind == "cut" else new,
+                    "kind": kind, "pct": pct, "new": max(new, MIN_PRICE) if kind != "offer" else new,
                     "due": today >= due_on, "due_on": due_on.isoformat(), "why": why})
     return out
 
 
+def market_today(d):
+    """Today's market value for a live listing's card (fresh eBay data, your own listings left out), or None."""
+    if not d.get("card_key") or d.get("stamp") or d.get("sealed") or d.get("variant") == "reverse_holo":
+        return None
+    try:
+        prices.refresh_card_asks(d["card_key"], d["name"], d["number"], d["language"])
+        prices.infer_sales(d["card_key"])
+    except Exception:
+        pass   # stored data still gives a value
+    return prices.blended_market(d["card_key"], d["grader"] if d.get("graded") else None, d.get("grade"),
+                                 d.get("condition") or "NM")[0]
+
+
 def markdowns(send=False):
-    """Plan (and with send=True, do) the due weekly steps on this app's live listings: lower the eBay price or send
-    watchers an offer. A due step with nothing to do on eBay (no watchers, already at the lowest price) still counts
-    as that week's step. A failed eBay call is left due for next time. Returns (plan, done, errors)."""
+    """Plan (and with send=True, do) the due weekly steps on this app's live listings: set the eBay price (to
+    today's market, or 5 % lower) or send watchers an offer. A due step with nothing to do on eBay (no watchers,
+    already at the lowest price) still counts as that week's step. A failed eBay call is left due for next time.
+    Best Offer amounts move with the price but never under your profit floor. Returns (plan, done, errors)."""
     if send:   # a cut starts from the price actually on eBay (Seller Hub edits) and skips listings that ended
         sync_live_prices()
     rows = []
@@ -483,23 +517,108 @@ def markdowns(send=False):
     plan = markdown_plan(rows, ebay.watcher_eligible())
     done, errors, today = 0, [], datetime.date.today().isoformat()
     for p in (x for x in plan if x["due"] and send):
+        d = json.loads(db.q("SELECT data_json FROM drafts WHERE id=?", (p["id"],))[0]["data_json"])
+        note = ""
+        if p["kind"] == "market":
+            m = market_today(d)
+            if m:
+                d["market"], d["market_at"] = round(m, 2), today
+                p["new"] = max(round(m * p["pct"] / 100, 2), MIN_PRICE)
+                p["why"] = "already at market" if abs(p["new"] - p["price"]) < 0.005 else ""
+            elif not d.get("market"):
+                note = " (no market value: lowered 5 %)"
         try:
-            if p["kind"] == "cut" and not p["why"]:
-                ebay.set_price(f"PP-{p['id']}", p["new"])
+            if p["kind"] in ("cut", "market") and not p["why"]:
+                ebay.set_price(f"PP-{p['id']}", p["new"], d.get("profit_floor") or profit_floor(d.get("market"), cost_of(d)))
             elif p["kind"] == "offer" and not p["why"]:
                 ebay.send_watcher_offer(p["listing_id"], p["pct"])
         except Exception as e:
             errors.append(f"#{p['id']}: {e}")
             continue
-        d = json.loads(db.q("SELECT data_json FROM drafts WHERE id=?", (p["id"],))[0]["data_json"])
-        if p["kind"] == "cut" and not p["why"]:
+        if p["kind"] in ("cut", "market") and not p["why"]:
             d["price"] = p["new"]
         d["md_step"], d["md_at"] = p["step"] + 1, today
         d.setdefault("md_log", []).append(f"{today} {p['kind']} {p['pct']:g}%" + (f" (none: {p['why']})" if p["why"] else
-                                                                                  f" -> £{p['new']:.2f}"))
+                                                                                  f" -> £{p['new']:.2f}{note}"))
         db.run("UPDATE drafts SET data_json=? WHERE id=?", (json.dumps(d), p["id"]))
         done += 1
     return plan, done, errors
+
+
+def relist(draft_id):
+    """Put a card that came back (order cancelled before posting, or returned) on sale again: same eBay listing,
+    the price it had, its weekly steps carry on a week from today. Spreadsheet note gets ', relisted <day>'."""
+    d = json.loads(db.q("SELECT data_json FROM drafts WHERE id=?", (draft_id,))[0]["data_json"])
+    listing_id = ebay.restock(f"PP-{draft_id}")
+    today = datetime.date.today()
+    d["back"] = {**(d.get("back") or {}), "relisted": today.isoformat()}
+    d["md_at"] = today.isoformat()
+    if d.get("note") and "relisted" not in d["note"]:
+        d["note"] += f", relisted {today.day} {today:%b}"
+    for k in ("outcome", "case"):   # refund and note stay (Refunds tile, spreadsheet note)
+        d.pop(k, None)
+    db.run("UPDATE drafts SET status='posted', listing_id=?, data_json=? WHERE id=?",
+           (listing_id, json.dumps(d), draft_id))
+    if d.get("inventory_id"):
+        from . import inventory
+        inventory.set_listed(d["inventory_id"], draft_id)
+    return listing_id
+
+
+def came_back():
+    """Drafts whose sale was cancelled or returned and that aren't on sale again: [(id, draft dict)]."""
+    out = []
+    for r in db.q("SELECT id, data_json FROM drafts WHERE status='ended'"):
+        d = json.loads(r["data_json"])
+        if d.get("back") and not d["back"].get("relisted"):
+            out.append((r["id"], d))
+    return out
+
+
+def relist_due():
+    """Relist every card whose order was cancelled before you posted it (the daily job). Returns (done, errors)."""
+    done, errors = 0, []
+    for did, d in came_back():
+        if d["back"].get("relist") != "auto":
+            continue
+        try:
+            relist(did)
+            done += 1
+        except Exception as e:
+            errors.append(f"#{did}: {e}")
+    return done, errors
+
+
+def tidy_live_offers(send=False):
+    """Every live listing's eBay offer checked against its price: the postage policy for that price (tracked from
+    `tracked_over`) and the Best Offer amounts (answer every offer, never under your floor). With send=True the
+    ones that differ are fixed. Returns (listings that differ [(id, title, price)], errors)."""
+    rows = db.q("SELECT id, data_json FROM drafts WHERE status='posted' AND listing_id IS NOT NULL")
+    def get(r):
+        try:
+            return ebay.call("GET", "/sell/inventory/v1/offer",
+                             params={"sku": f"PP-{r['id']}", "marketplace_id": ebay.MARKET}).json()["offers"][0]
+        except Exception:
+            return None
+    with ThreadPoolExecutor(4) as ex:
+        offers = list(ex.map(get, rows))
+    off, errors = [], []
+    for r, o in zip(rows, offers):
+        if not o or o.get("status") != "PUBLISHED":
+            continue
+        d = json.loads(r["data_json"])
+        price = float(o["pricingSummary"]["price"]["value"])
+        floor = d.get("profit_floor") or profit_floor(d.get("market"), cost_of(d))
+        if not ebay.offer_differs(o, price, floor):
+            continue
+        off.append((r["id"], d.get("title"), price))
+        if send:
+            try:
+                ebay.tidy_offer(o, price, floor)
+                ebay.put_offer(o)
+            except Exception as e:
+                errors.append(f"#{r['id']}: {e}")
+    return off, errors
 
 
 THANKS_SUBJECT = "Thanks for your order!"
@@ -561,6 +680,70 @@ def thank_buyers(send=False):
     return plan, sent, errors
 
 
+FEEDBACK = "Great buyer, quick payment. Thank you!"
+
+
+def feedback_plan(awaiting, orders, returns=(), inquiries=(), done=frozenset()):
+    """Pure. Which sales awaiting your feedback get it: the order line is paid with nothing refunded, cancelled or
+    under an open return / not-received claim. awaiting: ebay.awaiting_feedback(); orders: Fulfillment orders.
+    A sale is matched to its order line by item number (by eBay's order line id when a relisted card sold twice);
+    no match, or more than one: skipped. -> [awaiting entry + order_id, line_id]."""
+    by_item = {}
+    for o in orders:
+        for li in o.get("lineItems", []):
+            by_item.setdefault(str(li.get("legacyItemId")), []).append((o, li))
+    out = []
+    for a in awaiting:
+        if not a.get("buyer") or a.get("line") in done:
+            continue
+        lines = by_item.get(str(a["item_id"]), [])
+        if len(lines) > 1:
+            lines = [(o, li) for o, li in lines if o.get("legacyOrderId") == a.get("line")]
+        if len(lines) != 1:
+            continue
+        o, li = lines[0]
+        kind, _, _, case = prices.outcome(o, li, returns, inquiries)
+        if kind == "sold" and not case and o.get("orderPaymentStatus") == "PAID":
+            out.append({**a, "order_id": o["orderId"], "line_id": li["lineItemId"]})
+    return out
+
+
+def leave_feedback(send=False, days=60):
+    """Positive feedback for every buyer whose order (last `days`) is paid and clean. Returns (plan, sent, errors)."""
+    since = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    orders = ebay.orders(since)
+    try:
+        rets, inqs = ebay.returns(since), ebay.inquiries(since)
+    except ebay.EbayError:
+        return [], 0, ["couldn't read returns / claims, so no feedback left today"]
+    done = {r["line_id"] for r in db.q("SELECT line_id FROM feedback_left")}
+    plan = feedback_plan(ebay.awaiting_feedback(), orders, rets, inqs, done)
+    sent, errors = 0, []
+    for p in plan if send else []:
+        try:
+            ebay.leave_feedback(p["item_id"], p["transaction_id"], p["buyer"], FEEDBACK)
+        except ebay.EbayError as e:
+            errors.append(f"{p['item_id']}: {e}")
+            continue
+        db.run("INSERT OR REPLACE INTO feedback_left VALUES (?,?,?)",
+               (p["line"], p["order_id"], datetime.datetime.now().isoformat(timespec="seconds")))
+        sent += 1
+    return plan, sent, errors
+
+
+def check_questions(notify=True):
+    """Unanswered buyer questions -> setting 'questions' (shown in the app); a Windows notification for new ones."""
+    qs = ebay.unanswered_questions()
+    seen = set(db.setting("questions_seen") or [])
+    new = [q for q in qs if q["id"] not in seen]
+    db.set_setting("questions", {"at": datetime.datetime.now().isoformat(timespec="seconds"), "list": qs})
+    db.set_setting("questions_seen", sorted(seen | {q["id"] for q in qs})[-500:])
+    if new and notify and db.setting("message_alerts"):
+        from . import deals
+        deals.notify(f"{len(new)} new buyer question(s)", new[0]["subject"][:120], "https://mesg.ebay.co.uk/mesgweb/ViewMessages/0")
+    return qs
+
+
 def update_live_price(draft_id, price):
     """Set the price on the live eBay listing, then record it (only after eBay accepted it)."""
     d = json.loads(db.q("SELECT data_json FROM drafts WHERE id=?", (draft_id,))[0]["data_json"])
@@ -595,6 +778,7 @@ def post(draft_id):
         db.run("UPDATE drafts SET status='failed', error=?, data_json=? WHERE id=?", (str(e)[:2000], json.dumps(d), draft_id))
         raise
     d["posted_at"] = datetime.date.today().isoformat()   # stale-listing age (older posts fall back to created_at)
+    d["md_plan"] = 2   # weekly steps: 100 % of market after a week, then -5 %, -5 %, watcher offers (PLANS)
     db.run("UPDATE drafts SET status='posted', listing_id=?, data_json=? WHERE id=?", (listing_id, json.dumps(d), draft_id))
     return listing_id
 
@@ -606,12 +790,15 @@ def shop_stats(rows, today=None):
     today = today or datetime.date.today()
     since = (today - datetime.timedelta(days=30)).isoformat()
     out = {"live": 0, "live_value": 0.0, "sold": 0, "gross": 0.0, "net": 0.0, "sold30": 0, "gross30": 0.0,
-           "net30": 0.0, "days": []}
+           "net30": 0.0, "days": [], "refunded30": 0.0, "refunds30": 0}
     for status, created, d in rows:
+        if d.get("refund") and (d.get("refund_at") or "") >= since:
+            out["refunded30"] += float(d["refund"])
+            out["refunds30"] += 1
         if status == "posted":
             out["live"] += 1
             out["live_value"] += float(d.get("price") or 0)
-        elif d.get("sold_gross") is not None:
+        elif d.get("sold_gross") is not None and d.get("outcome") != "gone":
             out["sold"] += 1
             out["gross"] += float(d["sold_gross"])
             out["net"] += float(d.get("sold_net") or 0)

@@ -1,7 +1,8 @@
 """Keep your Excel workbook's Pokemon sheet in step with the cards this app lists and sells.
 
 Columns (as in the workbook): A card, B buy price, C listing price, D sold price; this app also writes the eBay
-SKU (PP-<draft id>) in column E so it finds the same row again. Cards ticked "Add to spreadsheet" get a new row
+SKU (PP-<draft id>) in column E so it finds the same row again, and a note in column F when a sale was refunded,
+returned or cancelled. Cards ticked "Add to spreadsheet" get a new row
 (A name, C listing price). A sale goes in where you'd type it: column C of 'Unsold Stuff', next to the card; your
 sheet's macro then moves it into that card's C and D on the Pokemon tab. Sold prices are net (what eBay pays you
 after fees, minus your posting cost). Writing goes through Excel itself (COM), which
@@ -20,7 +21,7 @@ from . import db
 ROOT = Path(__file__).resolve().parent.parent
 SHEET, FIRST_ROW = "Pokemon", 18          # card rows start under the totals block
 UNSOLD = "Unsold Stuff"                   # FILTER of unsold rows; column D = the Pokemon row number
-A, B, C, D, E = 1, 2, 3, 4, 5
+A, B, C, D, E, F = 1, 2, 3, 4, 5, 6
 _lock = threading.Lock()
 
 
@@ -67,16 +68,19 @@ def card_label(d):
 
 
 def items():
-    """[{sku, name, listing, sold, gross, add}] for every card this app posted that is live or sold. sold = net £.
+    """[{sku, name, listing, sold, gross, add, was, note, back}] for every card this app posted that is live or sold,
+    or came back after a cancelled / returned sale. sold = net £ (0 for a card refunded and gone); was = net
+    figures the app recorded before a refund changed them; note = what happened (column F).
     A listing taken down unsold is left out: it never gets a row (or a price update) in the sheet again."""
     out = []
     for r in db.q("SELECT id, status, data_json FROM drafts WHERE status IN ('posted', 'ended') AND listing_id IS NOT NULL"):
         d = json.loads(r["data_json"])
-        if r["status"] == "ended" and d.get("sold_net") is None:
+        if r["status"] == "ended" and d.get("sold_net") is None and not d.get("back"):
             continue
         auto = card_label({**d, "title": None}) if d.get("name") and d.get("number") else None
         out.append({"sku": f"PP-{r['id']}", "name": card_label(d), "auto": auto, "listing": d.get("price"),
-                    "sold": d.get("sold_net"), "gross": d.get("sold_gross"), "add": bool(d.get("to_sheet"))})
+                    "sold": d.get("sold_net"), "gross": d.get("sold_gross"), "add": bool(d.get("to_sheet")),
+                    "was": d.get("sold_was") or [], "note": d.get("note"), "back": bool(d.get("back"))})
     return out
 
 
@@ -97,14 +101,18 @@ def loose_key(s):
 
 
 def plan(rows, items, first_row=FIRST_ROW):
-    """Pure. rows: the sheet's A..E values from first_row down ([[a, b, c, d, e], ...]).
-    Returns (writes [(row, col, value)], sells [(row, net £)]).
+    """Pure. rows: the sheet's A..F values from first_row down ([[a, b, c, d, e, f], ...]; F optional).
+    Returns (writes [(row, col, value)], sells [(row, net £)], kept [card names]).
     A row tagged with the SKU is this card's row; else the first untagged, unsold row with the same card name is
     claimed (you typed it in yourself). No row: a new one at the end, only for cards ticked "Add to spreadsheet".
     Unsold: C follows the eBay price. Sold with D empty: a sale to enter via Unsold Stuff. A sold row still showing
-    the gross price an earlier sync wrote gets the net price instead. Never touches your buy price."""
+    the gross price an earlier sync wrote gets the net price instead. Never touches your buy price.
+    Refunds (the one time a sold figure changes): only on a row tagged with the card's SKU, and only while D still
+    shows a figure this app wrote (it["was"]): a part refund or a card gone after a refund gets the new figure in C
+    and D, a card that came back has D cleared (back in Unsold Stuff) and C = its listing price. D showing anything
+    else (your own figure) is left alone and the card is returned in `kept`. Column F gets the note."""
     tagged = {str(r[4]).strip(): i for i, r in enumerate(rows) if r[4] not in (None, "")}
-    claimed, writes, sells = set(tagged.values()), [], []
+    claimed, writes, sells, kept = set(tagged.values()), [], [], []
     end = first_row + max([i for i, r in enumerate(rows) if any(v not in (None, "") for v in r)], default=-1) + 1
     for it in items:
         i = tagged.get(it["sku"])
@@ -132,14 +140,27 @@ def plan(rows, items, first_row=FIRST_ROW):
             row, r = first_row + i, rows[i]
             if it.get("auto") and r[0] == it["auto"] != it["name"]:   # still the misread name this app wrote
                 writes.append((row, A, it["name"]))
+        ours = lambda v: isinstance(v, (int, float)) and any(abs(v - x) < 0.006 for x in it.get("was") or [] if x is not None)
         if it["sold"] is None:
-            if it["listing"] is not None and r[3] in (None, "") and r[2] != it["listing"]:
+            if r[3] not in (None, "") and it.get("back"):   # sale cancelled / returned: card back to unsold
+                if ours(r[3]):
+                    writes += [(row, D, None)] + ([(row, C, it["listing"])] if it["listing"] is not None else [])
+                else:
+                    kept.append(it["name"])
+            elif it["listing"] is not None and r[3] in (None, "") and r[2] != it["listing"]:
                 writes.append((row, C, it["listing"]))
         elif r[3] in (None, ""):
             sells.append((row, it["sold"]))
         elif it["gross"] is not None and r[3] == it["gross"] and it["sold"] != it["gross"]:
             writes += [(row, C, it["sold"]), (row, D, it["sold"])]
-    return writes, sells
+        elif it.get("was") and not (isinstance(r[3], (int, float)) and abs(r[3] - it["sold"]) < 0.006):   # refunded
+            if ours(r[3]):
+                writes += [(row, C, it["sold"]), (row, D, it["sold"])]
+            else:
+                kept.append(it["name"])
+        if it.get("note") and (r[5] if len(r) > 5 else None) != it["note"]:
+            writes.append((row, F, it["note"]))
+    return writes, sells, kept
 
 
 def _retry(fn, wait=120):
@@ -184,9 +205,9 @@ def sync():
             try:
                 ws = _retry(lambda: wb.Worksheets(SHEET))
                 last = max(_retry(lambda: ws.Cells(ws.Rows.Count, A).End(-4162).Row), FIRST_ROW)   # -4162 = xlUp
-                vals = _retry(lambda: ws.Range(ws.Cells(FIRST_ROW, A), ws.Cells(last, E)).Value)
+                vals = _retry(lambda: ws.Range(ws.Cells(FIRST_ROW, A), ws.Cells(last, F)).Value)
                 rows = [list(r) for r in (vals if isinstance(vals[0], tuple) else (vals,))]
-                writes, sells = plan(rows, its)
+                writes, sells, kept = plan(rows, its)
                 for row, col, v in writes:
                     _retry(lambda: setattr(ws.Cells(row, col), "Value", v))
                 for row, v in sells:
@@ -204,7 +225,9 @@ def sync():
     missing = [it["name"] for it in its if it["sold"] is not None and it["sku"] not in found]
     msg = (f"Spreadsheet: {n_rows} row(s) updated, {len(sells)} sale(s) entered"
            + (f"; {len(missing)} sold card(s) have no unsold row with that name in the sheet: "
-              + ", ".join(missing[:8]) + ("…" if len(missing) > 8 else "") if missing else ""))
+              + ", ".join(missing[:8]) + ("…" if len(missing) > 8 else "") if missing else "")
+           + (f"; {len(kept)} refunded sale(s) left as you typed them (Sold isn't a figure this app wrote): "
+              + ", ".join(kept[:8]) if kept else ""))
     db.set_setting("sheet_last", {"at": datetime.datetime.now().isoformat(timespec="seconds"), "msg": msg})
     return msg
 

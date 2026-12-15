@@ -38,52 +38,67 @@ def seed_followed():
 
 
 def main():
-    seed_followed()
-    plan = prices.refresh_plan()
+    """Every step runs on its own: one that fails is logged and the rest still run. A summary (with any errors) is
+    kept in the setting 'daily_last' for the app's sidebar, and errors pop up as a Windows notification."""
+    from core import deals, labels, listing, sheet
+    errors, lines = [], []
+
+    def step(name, fn, show=lambda r: r):
+        try:
+            r = fn()
+            msg = show(r)
+            if msg:
+                lines.append(f"{name}: {msg}")
+                print(f"{name}: {msg}", file=sys.stderr)
+            return r
+        except Exception as e:
+            errors.append(f"{name}: {str(e)[:300]}")
+            print(f"{name} FAILED: {e}", file=sys.stderr)
+
+    def errs(r):   # (…, errors) results: errors count as this step's errors
+        if r and r[-1]:
+            errors.extend(r[-1] if isinstance(r[-1], list) else [r[-1]])
+        return r
+
+    signed_in = bool(os.environ.get("EBAY_REFRESH_TOKEN") or db.setting("ebay_refresh_token"))
+    step("followed cards", seed_followed, lambda r: None)
+    plan = step("refresh plan", prices.refresh_plan, lambda r: f"{len(r)} followed cards due") or []
     before = prices.calls_today()
-    budget = db.setting("browse_budget")
-    print(f"{len(plan)} followed cards due; Browse calls used today {before}/{budget}", file=sys.stderr)
-    listing_only = db.setting("search_listing_only")   # eBay searches kept for pricing the cards you list
-    totals = {"cards": 0, "stopped": False} if listing_only else         prices.refresh_followed(plan, max_calls=int(0.4 * budget))   # leaves the rest for the deal scanner
-    _, totals["condition_cards"] = prices.refresh_condition_mults()      # LP/MP/HP prices vs NM, from listings
-    if os.environ.get("EBAY_REFRESH_TOKEN"):
-        try:
-            totals["own"] = prices.sync_own_sales()
-        except ebay.EbayError as e:
-            print(f"own orders: {e}", file=sys.stderr)
-    from core import labels, listing, sheet
-    if db.setting("watcher_offers_auto") and os.environ.get("EBAY_REFRESH_TOKEN"):
-        try:
-            _, done, errs = listing.markdowns(send=True)
-            print(f"weekly price drops / offers done: {done}" + (f"; errors: {errs}" if errs else ""), file=sys.stderr)
-        except Exception as e:
-            print(f"weekly price drops / offers: {e}", file=sys.stderr)
-    if db.setting("thank_buyers_auto") and os.environ.get("EBAY_REFRESH_TOKEN"):
-        try:
-            _, sent, errs = listing.thank_buyers(send=True)
-            print(f"buyers thanked: {sent}" + (f"; errors: {errs}" if errs else ""), file=sys.stderr)
-        except Exception as e:
-            print(f"thank buyers: {e}", file=sys.stderr)
-    if db.setting("label_auto"):
-        try:
-            print(f"labels emailed: {labels.check()}", file=sys.stderr)
-        except Exception as e:
-            print(f"labels: {e}", file=sys.stderr)
-    print(sheet.sync_quiet() or "spreadsheet sync off", file=sys.stderr)
-    try:
-        from core import learn
-        print(learn.run(), file=sys.stderr)
-    except Exception as e:
-        print(f"learning from posts: {e}", file=sys.stderr)
-    print(f"cards refreshed {totals.pop('cards')}/{len(plan)}"
-          + (" (stopped at this job's share of the Browse budget; the rest go first tomorrow)" if totals.pop("stopped") else "")
-          + f"; listings checked -> {totals or 'nothing to check yet'}; calls used {prices.calls_today() - before}")
-    if listing_only:
-        print("eBay searches kept for listing (Settings): followed cards and sealed products not refreshed", file=sys.stderr)
+    if not db.setting("search_listing_only"):
+        step("price refresh", lambda: prices.refresh_followed(plan, max_calls=int(0.4 * db.setting("browse_budget"))),
+             lambda r: f"{r.get('cards')} cards refreshed")
+    step("condition prices", prices.refresh_condition_mults, lambda r: f"{r[1]} cards")
+    if signed_in:
+        step("sales, refunds and returns", prices.sync_own_sales, lambda r: f"{r} card(s) updated")
+        step("relist cancelled orders", lambda: errs(listing.relist_due()), lambda r: f"{r[0]} relisted")
+        step("postage / Best Offer check", lambda: errs(listing.tidy_live_offers(send=True)),
+             lambda r: f"{len(r[0])} listing(s) fixed")
+        if db.setting("watcher_offers_auto"):
+            step("weekly price drops / offers", lambda: errs(listing.markdowns(send=True)), lambda r: f"{r[1]} done")
+        if db.setting("thank_buyers_auto"):
+            step("thank-you messages", lambda: errs(listing.thank_buyers(send=True)), lambda r: f"{r[1]} sent")
+        if db.setting("feedback_auto"):
+            step("feedback for buyers", lambda: errs(listing.leave_feedback(send=True)), lambda r: f"{r[1]} left")
+        step("buyer questions", listing.check_questions, lambda r: f"{len(r)} unanswered")
+        step("listing views", lambda: __import__("core.traffic", fromlist=["x"]).refresh(), lambda r: r)
     else:
-        n = ev.refresh_all(progress=lambda i, n, name: print(f"sealed {i}/{n} {name}", file=sys.stderr))
-        print(f"sealed products refreshed for {n} set(s)")
-    db.set_setting("last_refresh", datetime.now(timezone.utc).isoformat())
+        errors.append("not signed in to eBay: sales, price drops and messages skipped (run get_ebay_token.py)")
+    if db.setting("label_auto"):
+        step("labels", labels.check, lambda r: f"{r} emailed")
+    step("spreadsheet", sheet.sync_quiet, lambda r: r or "off")
+
+    def learn_run():
+        from core import learn
+        return learn.run()
+    step("learning from posts", learn_run)
+    if not db.setting("search_listing_only"):
+        step("sealed products", lambda: ev.refresh_all(progress=lambda i, n, name: None), lambda r: f"{r} set(s)")
+    lines.append(f"eBay searches used: {prices.calls_today() - before}")
+    now = datetime.now(timezone.utc).isoformat()
+    db.set_setting("daily_last", {"at": now, "errors": errors, "lines": lines})
+    db.set_setting("last_refresh", now)
+    if errors:
+        deals.notify(f"PokéProj morning run: {len(errors)} problem(s)", errors[0][:200])
 
 
 if __name__ == "__main__":

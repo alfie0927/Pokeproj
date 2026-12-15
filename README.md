@@ -35,10 +35,30 @@ shown on the card view as an EU reference, and only fills in sealed-EV hit cards
 (labelled). Played (LP) prices use a multiplier learned from cards with both raw and played sales once 10 cards
 qualify (Settings until then). Every value says its basis, e.g. `sold ×7 (30 d, ebay)` or `asks ×22 (low quartile)`.
 
-**Keep it running daily** (Windows Task Scheduler, 3 am):
+**Keep it running daily** (Windows Task Scheduler; the registered task runs at 08:00, and only while you're logged on):
 ```
-schtasks /create /sc daily /st 03:00 /tn PokeProjRefresh /tr "D:\pokeproj\.venv\Scripts\python.exe D:\pokeproj\refresh_daily.py"
+schtasks /create /sc daily /st 08:00 /tn PokeProjRefresh /tr "D:\pokeproj\.venv\Scripts\python.exe D:\pokeproj\refresh_daily.py"
 ```
+Each morning, step by step (one failing doesn't stop the rest; problems pop up as a Windows notification and in the
+app's sidebar, which also warns when no run happened for 26 hours):
+1. **Sales, refunds and returns**: every order changed in the last 90 days is re-read, so a refund, return or
+   cancellation after a sale is caught. Part refund: the sold figure drops by it. Card gone (not received, refunded
+   without a return, cancelled after posting): sold figure 0. Card back (order cancelled before posting, or
+   returned): the sale is taken off. A note says what happened (spreadsheet column F, List cards → Sold).
+2. **Relist cancelled orders**: a card whose order is cancelled before you post it goes back on eBay (same listing,
+   same price). Returned cards wait for you on the *Needs you* page (check the card first).
+3. **Postage and Best Offer check**: £20+ listings on the tracked postage policy, the rest on the letter policy;
+   Best Offer answers every offer (accept from X % of the price, decline under it, never under your floor).
+4. **Weekly steps** (`listing.PLANS`): cards listed from 15 Dec 2026 start at 100 % of market (Settings); unsold a
+   week → set to that day's market; then −5 %, −5 %; then watchers offered 5 % off every week. Cards listed before
+   keep −5 %, −5 %, offer 5 %, then 10 % weekly. Neither looks at the profit floor.
+5. Thank-you messages, **positive feedback for buyers** (paid, nothing refunded or open), **buyer questions**
+   (also every 15 minutes while the app runs; the app never answers), **listing views** (seen in search, opened,
+   watchers: List cards → Live), labels, spreadsheet, learning from posts.
+
+Listing views and exact fees (eBay's payout records, incl. fee credits and return-label charges) need the
+`sell.analytics.readonly` and `sell.finances` permissions: run `.venv\Scripts\python get_ebay_token.py` once and
+approve. Until then the app uses the order totals and shows watchers only.
 
 **Photos from your iPhone become drafts by themselves** (iCloud "pokemon" Shared Album → iCloud for Windows):
 `watch_photos.py` checks the album's folder every minute (Settings → Photo watcher shows the folder it found; set
@@ -73,7 +93,7 @@ draft (defaults to NM). Tips: photograph straight-on, in focus, with the bottom 
    (pillow-heif reads iPhone HEIC photos)
 2. Copy `.streamlit/secrets.toml.example` → `.streamlit/secrets.toml` and fill it in.
    eBay: free developer account at developer.ebay.com → create Production and Sandbox keysets → User Tokens
-   (OAuth, scopes `sell.inventory`, `sell.account`, `sell.fulfillment`). Production keys also need the marketplace
+   (OAuth, scopes `sell.inventory`, `sell.account`, `sell.fulfillment`, `sell.finances`, `sell.analytics.readonly`). Production keys also need the marketplace
    account-deletion step (choose the exemption: this app stores no eBay user data).
 3. Run: `.venv\Scripts\streamlit run app.py --server.address 0.0.0.0`
    Phone on home Wi-Fi: `http://<PC-IP>:8501` (allow Python through Windows Firewall).
@@ -92,13 +112,20 @@ draft (defaults to NM). Tips: photograph straight-on, in focus, with the bottom 
   condition, price, title, tick Accept, Save) → **Post** with a progress bar and cancel. Header shows your eBay
   listing allowance; posting is blocked with a reason when it's 0. **Live on eBay** syncs real prices from eBay
   (incl. Seller Hub edits), shows market now and a suggested price per listing, and lets you push price changes.
-  Listings more than 10 % above market or unsold after N days (Settings) are flagged ⚠; one button fills their
-  suggested prices into the table, and nothing changes on eBay until you press Push. **Best Offer** (Settings, off
-  by default) puts new listings on Best Offer with eBay auto-accepting from X % and auto-declining under Y % of the
-  price; a price push moves both figures with the price.
+  Listings more than 5 % above your start % of market or unsold after N days (Settings) are flagged ⚠; one button
+  fills their suggested prices into the table, and nothing changes on eBay until you press Push. **Best Offer**
+  (Settings, on by default): eBay accepts offers from X % of the price and declines the rest straight away; a price
+  change moves the figure with the price.
+- **Needs you** — lists buyer questions waiting, cards back
+  with you (Relist button) and open returns / not-received claims with eBay's respond-by date.
+- **To post** — paid orders still to dispatch, each card's photo, post-by date and **SEND TRACKED** on £20+ orders
+  or when the buyer paid for tracking; below, dispatched orders that should have tracking but have none on eBay.
 - **Excel spreadsheet** (Settings): every card the app posts gets a row on the workbook's *Pokemon* sheet (A card,
   B buy price, C listing price, D sold price, E eBay SKU), matched to a row you typed yourself when the name and
-  number agree (`Kingdra TG03` = `Kingdra TG03/TG30`). Your buy and sold figures are never overwritten. It runs
+  number agree (`Kingdra TG03` = `Kingdra TG03/TG30`). Your buy and sold figures are never overwritten, except
+  when a sale is refunded: then, only on a row tagged with the card's SKU and only while Sold still shows the figure
+  this app wrote, Sold becomes the new figure (0 for a card that's gone; cleared for a card that came back, so it's
+  in *Unsold Stuff* again) and column F says what happened. It runs
   after posting, price pushes, syncing your sold orders and the daily refresh, through Excel itself so macros, stock
   data and FILTER formulas survive. If the workbook is open, the changes go into the open window for you to save.
   Dated backup in `data/sheet_backups/` before the first write each day. Needs `pip install pywin32`.

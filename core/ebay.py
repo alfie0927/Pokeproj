@@ -280,9 +280,9 @@ def get_items(ids):
         return list(ex.map(one, ids))
 
 
-def orders(since_iso):
-    """Your own paid orders since an ISO timestamp (Sell Fulfillment; token needs sell.fulfillment scope)."""
-    out, params = [], {"filter": f"creationdate:[{since_iso}..]", "limit": 200}
+def orders(since_iso, modified=False):
+    """Your own orders created (modified=True: changed, e.g. refunded) since an ISO timestamp (Sell Fulfillment)."""
+    out, params = [], {"filter": f"{'lastmodifieddate' if modified else 'creationdate'}:[{since_iso}..]", "limit": 200}
     while True:
         j = call("GET", "/sell/fulfillment/v1/order", params=params).json()
         out += j.get("orders", [])
@@ -361,13 +361,13 @@ def condition_payload(d):
 
 def best_offer_terms(price, enabled=None, accept_pct=None, decline_pct=None, floor=None):
     """Inventory API bestOfferTerms for a listing at `price` (Settings by default), or None when Best Offer is off.
-    eBay answers offers itself: >= accept_pct % of the price accepted, under decline_pct % declined. With a profit
-    floor (listing.profit_floor), offers under it are always declined and never auto-accepted."""
+    eBay answers every offer itself: at or above bo_answer_pct % of the price accepted, under it declined (none
+    left waiting for you). With a profit floor (listing.profit_floor), offers under it are always declined."""
     enabled = db.setting("best_offer") if enabled is None else enabled
     if not enabled:
         return None
-    acc = float(db.setting("bo_accept_pct") if accept_pct is None else accept_pct)
-    dec = float(db.setting("bo_decline_pct") if decline_pct is None else decline_pct)
+    acc = float(db.setting("bo_answer_pct") if accept_pct is None else accept_pct)
+    dec = acc if decline_pct is None else float(decline_pct)
     if floor and price > 0:   # as % of this price, so the floor wins whichever is higher
         dec = max(dec, floor / price * 100)
         acc = max(acc, dec)
@@ -377,8 +377,10 @@ def best_offer_terms(price, enabled=None, accept_pct=None, decline_pct=None, flo
         terms["autoAcceptPrice"] = gbp(acc)
     if 0 < dec < min(acc, 100):
         terms["autoDeclinePrice"] = gbp(dec)
-    elif floor and 0 < dec < 100:   # floor at the accept level: decline everything under it
+    elif 0 < dec < 100:   # decline at the accept level: everything under it declined, 1p below
         terms["autoDeclinePrice"] = gbp(dec - 0.01 / price * 100)
+    elif dec >= 100 and price > 0.01:   # the floor is above the price: every offer would be under it, so declined
+        terms["autoDeclinePrice"] = gbp(100 - 0.01 / price * 100)
     return terms
 
 
@@ -387,7 +389,7 @@ def post_listing(sku, d, image_urls):
     condition, descriptors = condition_payload(d)
     call("PUT", f"/sell/inventory/v1/inventory_item/{sku}", json={
         "availability": {"shipToLocationAvailability": {"quantity": 1}},
-        "condition": condition, "conditionDescriptors": descriptors,
+        "condition": condition, "conditionDescriptors": descriptors, "packageWeightAndSize": PACKAGE,
         "product": {"title": d["title"][:80], "description": d["description"],
                     "aspects": {k: [str(v)] for k, v in d["aspects"].items() if v not in (None, "")},
                     "imageUrls": image_urls}})
@@ -454,15 +456,6 @@ def selling_limits():
             "active": int(xml_first(t, "TotalNumberOfEntries") or 0)}
 
 
-def rescale_offer_terms(terms, old_price, new_price):
-    """Pure. bestOfferTerms with auto-accept/decline £ moved to the same % of new_price."""
-    out = dict(terms)
-    for k in ("autoAcceptPrice", "autoDeclinePrice"):
-        if terms.get(k) and old_price > 0:
-            out[k] = {"value": f"{float(terms[k]['value']) / old_price * new_price:.2f}", "currency": "GBP"}
-    return out
-
-
 def watcher_eligible():
     """Listing ids whose watchers can be sent an offer right now (Sell Negotiation API, read-only)."""
     out, offset = [], 0
@@ -481,6 +474,120 @@ def send_watcher_offer(listing_id, pct):
         "allowCounterOffer": False, "offerDuration": {"unit": "DAY", "value": 2},
         "message": "Thanks for watching - here's a little off if you'd like it.",
         "offeredItems": [{"listingId": str(listing_id), "discountPercentage": f"{pct:g}", "quantity": 1}]}).json()
+
+
+def _post_order(path, key, **params):
+    """Post-Order API search (returns, not-received claims): same user token, sent as IAF."""
+    r = _http.get(hosts()[0] + path, params={"limit": 200, **params}, timeout=30, headers={
+        "Authorization": f"IAF {_token('user')}", "X-EBAY-C-MARKETPLACE-ID": MARKET, "Accept": "application/json"})
+    if r.status_code >= 400:
+        raise EbayError(f"GET {path} -> {r.status_code}: {r.text[:300]}")
+    return r.json().get(key) or []
+
+
+def returns(since_iso):
+    """Returns opened since a date: [{returnId, orderId, state, creationInfo.item.itemId, sellerTotalRefund, ...}]."""
+    return _post_order("/post-order/v2/return/search", "members", creation_date_range_from=since_iso)
+
+
+def inquiries(since_iso):
+    """'Item not received' claims since a date: [{itemId, transactionId, inquiryStatusEnum, claimAmount, ...}]."""
+    return _post_order("/post-order/v2/inquiry/search", "members", inquiry_creation_date_range_from=since_iso)
+
+
+PACKAGE = {"packageType": "LETTER", "weight": {"value": 20, "unit": "GRAM"},
+           "dimensions": {"length": 16, "width": 11, "height": 1, "unit": "CENTIMETER"}}   # card in a top loader
+
+
+def ensure_package(sku, qty=1):
+    """A full offer update needs a package size on the item (eBay error 25002 without one): add it if missing.
+    An item eBay holds without a quantity (error 25604 'Availability not found') gets the offer's quantity."""
+    it = call("GET", f"/sell/inventory/v1/inventory_item/{sku}").json()
+    if not it.get("packageWeightAndSize"):
+        it["packageWeightAndSize"] = PACKAGE
+        it.setdefault("availability", {"shipToLocationAvailability": {"quantity": qty}})
+        call("PUT", f"/sell/inventory/v1/inventory_item/{sku}",
+             json={k: v for k, v in it.items() if k not in ("sku", "locale", "groupIds", "inventoryItemGroupKeys")})
+
+
+def restock(sku):
+    """Put a sold-out listing back on sale (quantity 1): the same listing, watchers kept. Used when the order was
+    cancelled before posting or the card came back. Publishes the offer again if eBay unpublished it."""
+    offer = call("GET", "/sell/inventory/v1/offer", params={"sku": sku, "marketplace_id": MARKET}).json()["offers"][0]
+    r = call("POST", "/sell/inventory/v1/bulk_update_price_quantity", json={"requests": [{
+        "sku": sku, "shipToLocationAvailability": {"quantity": 1},
+        "offers": [{"offerId": offer["offerId"], "availableQuantity": 1}]}]}).json()
+    res = (r.get("responses") or [{}])[0]
+    if res.get("statusCode", 200) >= 400 or res.get("errors"):
+        raise EbayError(f"Restock {sku} failed: {(res.get('errors') or [{}])[0].get('message', res)}")
+    offer = call("GET", "/sell/inventory/v1/offer", params={"sku": sku, "marketplace_id": MARKET}).json()["offers"][0]
+    if offer.get("status") != "PUBLISHED":
+        return call("POST", f"/sell/inventory/v1/offer/{offer['offerId']}/publish").json()["listingId"]
+    return offer["listing"]["listingId"]
+
+
+def transactions(order_id):
+    """eBay's payout records for one order (Sell Finances; needs the sell.finances sign-in): [{transactionType,
+    bookingEntry CREDIT|DEBIT, amount, totalFeeAmount, ...}]: SALE, REFUND, SHIPPING_LABEL, NON_SALE_CHARGE, CREDIT."""
+    j = call("GET", "/sell/finances/v1/transaction", host="https://apiz.ebay.com",
+             params={"filter": f"orderId:{{{order_id}}}", "limit": 200}).json()
+    return j.get("transactions") or []
+
+
+def trading(call_name, inner):
+    """One Trading API call with your user token. Returns the response XML; raises EbayError unless it succeeded."""
+    body = (f'<?xml version="1.0" encoding="utf-8"?><{call_name}Request xmlns="urn:ebay:apis:eBLBaseComponents">'
+            f"{inner}</{call_name}Request>")
+    r = _http.post(hosts()[0] + "/ws/api.dll", data=body.encode(), timeout=30, headers={
+        "X-EBAY-API-CALL-NAME": call_name, "X-EBAY-API-SITEID": "3", "X-EBAY-API-COMPATIBILITY-LEVEL": "1225",
+        "X-EBAY-API-IAF-TOKEN": _token("user"), "Content-Type": "text/xml"})
+    if xml_first(r.text, "Ack") not in ("Success", "Warning"):
+        raise EbayError(f"{call_name}: {xml_first(r.text, 'LongMessage') or r.text[:300]}")
+    return r.text
+
+
+def awaiting_feedback():
+    """Sales you haven't left the buyer feedback for yet: [{item_id, transaction_id, line, buyer}] (Trading
+    GetItemsAwaitingFeedback, read-only)."""
+    out, page = [], 1
+    while True:
+        t = trading("GetItemsAwaitingFeedback", f"<Pagination><EntriesPerPage>200</EntriesPerPage>"
+                                                f"<PageNumber>{page}</PageNumber></Pagination>")
+        for x in re.findall(r"<Transaction>(.*?)</Transaction>", t, re.S):
+            buyer = re.search(r"<Buyer>.*?<UserID>(.*?)</UserID>", x, re.S)
+            out.append({"item_id": xml_first(x, "ItemID"), "transaction_id": xml_first(x, "TransactionID"),
+                        "line": xml_first(x, "OrderLineItemID"), "buyer": buyer and buyer[1]})
+        if page >= int(xml_first(t, "TotalNumberOfPages") or 1):
+            return out
+        page += 1
+
+
+def leave_feedback(item_id, transaction_id, buyer, text):
+    """Leave a buyer positive feedback (Trading LeaveFeedback). Outward-facing and permanent. Never retried."""
+    from xml.sax.saxutils import escape
+    trading("LeaveFeedback", f"<ItemID>{int(item_id)}</ItemID><TransactionID>{int(transaction_id)}</TransactionID>"
+                             f"<TargetUser>{escape(buyer)}</TargetUser><CommentType>Positive</CommentType>"
+                             f"<CommentText>{escape(text[:80])}</CommentText>")
+
+
+def unanswered_questions(days=29):
+    """Buyer questions waiting for your answer: [{id, item_id, title, subject, body, at, url}] (Trading
+    GetMemberMessages, read-only). eBay keeps a 30-day window."""
+    from html import unescape
+    now = time.time()
+    iso = lambda t: time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(t))
+    t = trading("GetMemberMessages", "<MailMessageType>AskSellerQuestion</MailMessageType>"
+                                     "<MessageStatus>Unanswered</MessageStatus>"
+                                     f"<StartCreationTime>{iso(now - days * 86400)}</StartCreationTime>"
+                                     f"<EndCreationTime>{iso(now)}</EndCreationTime>")
+    out = []
+    for x in re.findall(r"<MemberMessageExchange>(.*?)</MemberMessageExchange>", t, re.S):
+        q = xml_first(x, "Question") or ""
+        out.append({"id": xml_first(q, "MessageID"), "item_id": xml_first(x, "ItemID"),
+                    "title": unescape(xml_first(x, "Title") or ""), "subject": unescape(xml_first(q, "Subject") or ""),
+                    "body": unescape(xml_first(q, "Body") or ""), "at": xml_first(x, "CreationDate") or "",
+                    "url": "https://mesg.ebay.co.uk/mesgweb/ViewMessages/0"})
+    return out
 
 
 def feedback_received(days=60):
@@ -534,18 +641,8 @@ def set_price(sku, price, floor=None):
     if not offers:
         raise EbayError(f"No eBay offer found for {sku}")
     o = offers[0]
-    bo = (o.get("listingPolicies") or {}).get("bestOfferTerms") or {}
-    if bo.get("bestOfferEnabled"):
-        # auto-accept/decline are £ figures: move them with the price (same % of it), in one offer update
-        terms = rescale_offer_terms(bo, float(o["pricingSummary"]["price"]["value"]), price)
-        if floor:   # a lower price must not drag the auto-accept / auto-decline under the profit floor
-            for k in ("autoAcceptPrice", "autoDeclinePrice"):
-                if terms.get(k) and float(terms[k]["value"]) < floor:
-                    terms[k] = {"value": f"{min(floor, price - 0.01):.2f}", "currency": "GBP"}
-        o["listingPolicies"]["bestOfferTerms"] = terms
-        o["pricingSummary"]["price"] = {"value": f"{price:.2f}", "currency": "GBP"}
-        call("PUT", f"/sell/inventory/v1/offer/{o['offerId']}",
-             json={k: v for k, v in o.items() if k not in ("offerId", "status", "listing", "statusReason")})
+    if tidy_offer(o, price, floor):   # Best Offer amounts or postage policy move with the price: one offer update
+        put_offer(o)
         return
     r = call("POST", "/sell/inventory/v1/bulk_update_price_quantity", json={"requests": [{
         "sku": sku, "offers": [{"offerId": offers[0]["offerId"],
@@ -553,6 +650,44 @@ def set_price(sku, price, floor=None):
     res = (r.get("responses") or [{}])[0]
     if res.get("statusCode", 200) >= 400 or res.get("errors"):
         raise EbayError(f"Price update for {sku} failed: {(res.get('errors') or [{}])[0].get('message', res)}")
+
+
+def tidy_offer(o, price, floor=None):
+    """Bring an offer (as GET returns it) in line with `price`: the price, the postage policy for it (tracked from
+    `tracked_over`), and Best Offer terms (one answer-every-offer threshold, never under the floor) when Best Offer
+    is on. Edits `o` in place. Returns True when the offer needs a full PUT (anything besides the bare price changed,
+    or Best Offer is on), False when a plain price update will do."""
+    lp = o.setdefault("listingPolicies", {})
+    full = False
+    want = postage_for(price)[0]
+    if want and lp.get("fulfillmentPolicyId") != want:
+        lp["fulfillmentPolicyId"], full = want, True
+    if (lp.get("bestOfferTerms") or {}).get("bestOfferEnabled"):
+        lp["bestOfferTerms"], full = best_offer_terms(price, enabled=True, floor=floor), True
+    o["pricingSummary"]["price"] = {"value": f"{price:.2f}", "currency": "GBP"}
+    return full
+
+
+def offer_differs(o, price, floor=None):
+    """Pure-ish (reads Settings). True when an offer's postage policy or Best Offer amounts aren't what tidy_offer
+    would set for `price`: the daily tidy-up only touches those listings."""
+    lp = o.get("listingPolicies") or {}
+    want = postage_for(price)[0]
+    if want and lp.get("fulfillmentPolicyId") != want:
+        return True
+    bo = lp.get("bestOfferTerms") or {}
+    if not bo.get("bestOfferEnabled"):
+        return False
+    terms = best_offer_terms(price, enabled=True, floor=floor)
+    val = lambda t, k: round(float((t.get(k) or {}).get("value", -1)), 2)
+    return any(val(bo, k) != val(terms, k) for k in ("autoAcceptPrice", "autoDeclinePrice"))
+
+
+def put_offer(o):
+    """PUT a whole offer back (after tidy_offer). eBay refuses it (error 25002) unless the item has a package size."""
+    ensure_package(o["sku"], int(o.get("availableQuantity") or 1))
+    call("PUT", f"/sell/inventory/v1/offer/{o['offerId']}",
+         json={k: v for k, v in o.items() if k not in ("offerId", "status", "listing", "statusReason")})
 
 
 def listing_url(listing_id):

@@ -924,7 +924,6 @@ def test_best_offer_terms():
     assert t == {"bestOfferEnabled": True, "autoAcceptPrice": {"value": "18.40", "currency": "GBP"},
                  "autoDeclinePrice": {"value": "16.00", "currency": "GBP"}}
     assert "autoDeclinePrice" not in ebay.best_offer_terms(20, True, 92, 0)
-    assert ebay.rescale_offer_terms(t, 20, 10)["autoAcceptPrice"]["value"] == "9.20"
 
 
 def test_stale_check():
@@ -947,7 +946,7 @@ def test_sheet_plan():
     items = [it("PP-1", "mew 53/108", 12.0), it("PP-2", "Pikachu 1/1", 4, 3.1, 4.5, add=False),
              it("PP-3", "Gulpin 154/142", 6.0), it("PP-4", "Zubat 1/1", 3.0, add=False),
              it("PP-5", "Eevee 1/1", 8, 6.2, 8.0, add=False), it("PP-6", "Onix 2/2", 5.0, 3.5, 5.0)]
-    w, sells = sheet.plan(rows, items, first_row=18)
+    w, sells, _ = sheet.plan(rows, items, first_row=18)
     assert not any(r == 18 for r, _, _ in w)                              # ticked dupe: your Mew row untouched
     assert (23, 1, "mew 53/108") in w and (23, 5, "PP-1") in w and (23, 3, 12.0) in w   # ...it gets its own row
     assert (21, 3.1) in sells and not any(r == 21 for r, _, _ in w)        # sale goes via Unsold Stuff
@@ -955,11 +954,11 @@ def test_sheet_plan():
     assert not any(v == "PP-4" for _, _, v in w)                          # not ticked: no new row
     assert (22, 3, 6.2) in w and (22, 4, 6.2) in w                        # gross corrected to net
     assert (25, 1, "Onix 2/2") in w and (25, 3.5) in sells                # added and already sold
-    w2, s2 = sheet.plan([], [it("PP-9", "Ditto 1/1", 6.0, 4.8, 6.0, add=False)], first_row=18)
+    w2, s2, _ = sheet.plan([], [it("PP-9", "Ditto 1/1", 6.0, 4.8, 6.0, add=False)], first_row=18)
     assert w2 == [] and s2 == []                       # sold, not ticked, no row for it: no new row
     rows3 = [["Oricorio ex MEP024", None, 12, None, None], ["Magnemite 66/109 REV HOLO", None, 10, None, None],
              ["Magnemite 66/109", None, 9, None, None], ["Mewtwo V 72/78 ACE 9", None, 50, None, None]]
-    w3, s3 = sheet.plan(rows3, [it("PP-71", "Oricorio ex 024", 11, 11.0, 11.0, add=False),
+    w3, s3, _ = sheet.plan(rows3, [it("PP-71", "Oricorio ex 024", 11, 11.0, 11.0, add=False),
                                 it("PP-72", "Magnemite 66/109", 10, 10.0, 10.0, add=False),
                                 it("PP-73", "Mewtwo V 072/78 ACE 9", 45, 45.0, 45.0, add=False),
                                 it("PP-74", "Mewtwo V 072/78", 45, 45.0, 45.0, add=False)], first_row=18)
@@ -968,8 +967,22 @@ def test_sheet_plan():
     assert not any(v == "PP-74" for _, _, v in w3)
     # a sale already in the sheet whose tag was lost is recognised, not entered again on another copy
     rows4 = [["Zapdos ex 202/165", None, 65, 65, None], ["Zapdos ex 202/165", None, 60, None, None]]
-    w4, s4 = sheet.plan(rows4, [it("PP-39", "Zapdos ex 202/165", 65, 65.0, 65.0, add=False)], first_row=18)
+    w4, s4, _ = sheet.plan(rows4, [it("PP-39", "Zapdos ex 202/165", 65, 65.0, 65.0, add=False)], first_row=18)
     assert w4 == [(18, 5, "PP-39")] and s4 == []
+    # refunds: only tagged rows still showing a figure this app wrote change; F gets the note
+    rr = lambda sku, sold, back=False, was=(), note=None, listing=9.0: {**it(sku, "x", listing, sold, sold, False),
+                                                                        "was": list(was), "note": note, "back": back}
+    rows5 = [["A", None, 46.95, 46.95, "PP-44", None], ["B", None, 14.7, 14.7, "PP-81", None],
+             ["C", None, 70, 70, "PP-61", None], ["D", None, 60.63, 60.63, "PP-62", None], ["E", None, 5, 5, "PP-90", "x"]]
+    w5, s5, kept = sheet.plan(rows5, [rr("PP-44", 42.5, was=[46.95], note="Part refund £4.45, 14 Dec"),
+                                      rr("PP-81", None, True, [14.7], "Order cancelled 14 Dec, relisted", 12.0),
+                                      rr("PP-61", 0.0, was=[69.08], note="Not received, refunded £70.63, 12 Dec"),
+                                      rr("PP-62", 0.0, was=[60.63], note="n"),
+                                      rr("PP-90", 5.0)], first_row=18)
+    assert (18, 3, 42.5) in w5 and (18, 4, 42.5) in w5 and (18, 6, "Part refund £4.45, 14 Dec") in w5
+    assert (19, 4, None) in w5 and (19, 3, 12.0) in w5                    # card back: D cleared, C = listing
+    assert not any(r == 20 and c in (3, 4) for r, c, _ in w5) and "x" in kept   # D isn't the app's figure: kept
+    assert (21, 4, 0.0) in w5 and not any(r == 22 for r, _, _ in w5) and not s5   # gone: 0; unchanged sale
     assert not any(r == 19 for r, _, _ in w)
     assert sheet.match_key("Kingdra TG03/TG30") == sheet.match_key("Kingdra TG3") == "kingdra tg3"
     assert sheet.card_label({"name": "HPL", "number": "", "title": "Meowth 0207/07 Chinese"}) == "Meowth 0207/07 Chinese"
@@ -1422,6 +1435,111 @@ def test_skyridge_h_numbers():
     best, _ = vision.pick_card([r35, h32], ["1304H32"])          # debris glued in front of the H number
     assert best and best["id"] == "ecard3-H32"
     assert vision.number_similarity("x 148 y", "48") == 0.0     # a bare digits number still needs the whole word
+
+
+def _order(pay="PAID", cancel="NONE_REQUESTED", ful="FULFILLED", total=12.1, due=12.1, refunds=(), line_ref=(),
+           item="840", created="2026-12-01T10:00:00.000Z", lines=None):
+    li = lines or [{"legacyItemId": item, "lineItemId": "L1", "sku": "PP-1", "lineItemCost": {"value": str(total)},
+                    "total": {"value": str(total)}, "refunds": [{"amount": {"value": str(a)}} for a in line_ref]}]
+    return {"orderId": "O1", "legacyOrderId": f"{item}-1", "creationDate": created, "orderPaymentStatus": pay,
+            "cancelStatus": {"cancelState": cancel}, "orderFulfillmentStatus": ful, "lineItems": li,
+            "pricingSummary": {"total": {"value": str(total)}},
+            "paymentSummary": {"totalDueSeller": {"value": str(due)},
+                               "refunds": [{"amount": {"value": str(a)}, "refundDate": "2026-12-14T09:00:00.000Z"}
+                                           for a in refunds]}}
+
+
+def test_sale_outcomes():
+    """Shapes of your real orders (PP-44, PP-278, PP-90, PP-61, PP-46, PP-68), anonymised."""
+    ret = lambda state: {"state": state, "status": state, "creationInfo": {"item": {"itemId": "840"},
+                         "creationDate": {"value": "2026-12-08T00:00:00.000Z"}},
+                         "sellerTotalRefund": {"estimatedRefundAmount": {"value": 32.55}},
+                         "sellerResponseDue": {"respondByDate": {"value": "2026-12-30T07:00:00.000Z"}}}
+    inq = {"itemId": 840, "inquiryStatusEnum": "CLOSED", "creationDate": {"value": "2026-12-02T00:00:00.000Z"}}
+    o = lambda **k: (lambda x: (x, x["lineItems"][0]))(_order(**k))
+    assert prices.outcome(*o())[0] == "sold"
+    assert prices.outcome(*o(pay="PENDING"))[0] == "pending"
+    part = o(pay="PARTIALLY_REFUNDED", total=48.5, due=44.05, refunds=[4.45], line_ref=[4.45])
+    assert prices.outcome(*part)[:3] == ("part", 4.45, "2026-12-14T09:00:00.000Z")
+    assert prices.line_net(*part, 1.55) == 42.5                       # 48.50 - 1.55 postage - 4.45 refund
+    assert prices.line_net(*o(total=10, due=10), 1.55) == 8.45
+    cancelled = dict(pay="FULLY_REFUNDED", cancel="CANCELED", due=0, refunds=[11.74], line_ref=[12.1])
+    assert prices.outcome(*o(ful="NOT_STARTED", **cancelled))[0] == "cancelled"     # card still with you
+    assert prices.outcome(*o(**cancelled))[0] == "gone"                              # cancelled after posting
+    refunded = dict(pay="FULLY_REFUNDED", due=0, refunds=[6.93], line_ref=[6.93])
+    assert prices.outcome(*o(**refunded), returns=[ret("CLOSED")])[0] == "returned"
+    assert prices.outcome(*o(**refunded), returns=[ret("CLOSED")], inquiries=[inq])[0] == "gone"
+    assert prices.outcome(*o(**refunded))[0] == "gone"                               # refunded, no return
+    k, _, _, case = prices.outcome(*o(), returns=[ret("ITEM_READY_TO_SHIP")])
+    assert k == "sold" and case["kind"] == "return" and case["respond_by"] == "2026-12-30" and case["amount"] == 32.55
+    old_ret = ret("CLOSED")   # a return from before this order (the card sold again later) doesn't count
+    old_ret["creationInfo"]["creationDate"]["value"] = "2026-11-01T00:00:00.000Z"
+    assert prices.outcome(*o(**refunded), returns=[old_ret])[0] == "gone"
+    assert prices._day("2026-12-04T09:00:00.000Z") == "4 Dec"
+    # eBay payout records: fee credits count, return labels are kept apart
+    t = lambda kind, amt, entry="CREDIT": {"transactionType": kind, "amount": {"value": str(amt)}, "bookingEntry": entry}
+    assert prices.paid_out([t("SALE", 12.0), t("REFUND", 12.0, "DEBIT"), t("CREDIT", 0.3),
+                            t("SHIPPING_LABEL", 3.2, "DEBIT")]) == (0.3, 3.2)
+
+
+def test_markdown_plan_2():
+    """Listed from 15 Dec 2026: 110 % of market, then market after a week, -5 %, -5 %, watcher offers 5 % weekly."""
+    today = date(2026, 12, 30)
+    row = lambda i, step, price, market=20.0, at="2026-12-20": (i, f"L{i}", {"md_plan": 2, "md_step": step,
+                                                                            "md_at": at, "price": price, "market": market})
+    plan = {p["id"]: p for p in listing.markdown_plan(
+        [row(1, 0, 22.0), row(2, 1, 20.0), row(3, 2, 19.0), row(4, 3, 18.05), row(5, 9, 18.05), row(6, 0, 22.0, None),
+         row(7, 0, 20.0), row(8, 0, 22.0, at="2026-12-28")], {"L4"}, today)}
+    assert (plan[1]["kind"], plan[1]["new"], plan[1]["why"]) == ("market", 20.0, "")
+    assert (plan[2]["kind"], plan[2]["new"]) == ("cut", 19.0)
+    assert (plan[3]["kind"], plan[3]["new"]) == ("cut", 18.05)
+    assert (plan[4]["kind"], plan[4]["pct"], plan[4]["why"]) == ("offer", 5, "")
+    assert (plan[5]["kind"], plan[5]["pct"], plan[5]["why"]) == ("offer", 5, "no watchers to send an offer to")
+    assert plan[6]["new"] == 20.9                                  # no market at all: 5 % lower
+    assert plan[7]["why"] == "already at market"                   # nothing to change, still counts as the step
+    assert not plan[8]["due"] and plan[8]["due_on"] == "2027-01-04"
+    old = listing.markdown_plan([(9, "L9", {"md_step": 3, "md_at": "2026-12-20", "price": 10.0})], {"L9"}, today)[0]
+    assert (old["kind"], old["pct"]) == ("offer", 10)              # listed before: the old schedule, unchanged
+    assert listing.stale_check(22, 20, 3, 14, 0, None, 1.15) == (None, None)       # 110 % start isn't flagged
+    assert listing.stale_check(24, 20, 3, 14, 0, None, 1.15)[0] == "above market"
+
+
+def test_answer_every_offer():
+    from core import ebay
+    t = ebay.best_offer_terms(20, True, 90)
+    assert t["autoAcceptPrice"]["value"] == "18.00" and t["autoDeclinePrice"]["value"] == "17.99"
+    t = ebay.best_offer_terms(20, True, 90, floor=19)                # never accepts under the floor
+    assert t["autoAcceptPrice"]["value"] == "19.00" and t["autoDeclinePrice"]["value"] == "18.99"
+    t = ebay.best_offer_terms(10.45, True, 90, floor=34.78)          # price under the floor: every offer declined
+    assert "autoAcceptPrice" not in t and t["autoDeclinePrice"]["value"] == "10.44"
+
+
+def test_feedback_plan():
+    good = _order(item="1")
+    refunded = _order(item="2", pay="FULLY_REFUNDED", due=0, refunds=[5], line_ref=[12.1])
+    waiting = lambda item, line, buyer="b": {"item_id": item, "transaction_id": "9", "line": line, "buyer": buyer}
+    resold = [_order(item="3"), {**_order(item="3", pay="FULLY_REFUNDED", cancel="CANCELED", due=0, refunds=[1],
+                                          line_ref=[12.1]), "legacyOrderId": "3-2"}]
+    plan = listing.feedback_plan([waiting("1", "1-1"), waiting("2", "2-1"), waiting("4", "4-1"),
+                                  waiting("1", "1-1", None), waiting("3", "3-2"), waiting("3", "3-1")],
+                                 [good, refunded] + resold)
+    assert [(p["item_id"], p["line"]) for p in plan] == [("1", "1-1"), ("3", "3-1")]
+    assert listing.feedback_plan([waiting("1", "1-1")], [good], done={"1-1"}) == []
+
+
+def test_after_sale_pages():
+    from core import traffic
+    from ui import post_page
+    assert traffic.flag({"seen": 900, "views": 30}, 10) == "seen, not bought"
+    assert traffic.flag({"seen": 40, "views": 1}, 10) == "hardly seen"
+    assert traffic.flag({"seen": 40}, 3) is None and traffic.flag({}, 10) is None
+    o = lambda price, svc="UK_RoyalMail2ndClassLetter", ful="NOT_STARTED", by="2026-12-16": {
+        **_order(total=price, ful=ful), "fulfillmentStartInstructions": [{"shippingStep": {"shippingServiceCode": svc}}],
+        "lineItems": [{"lineItemCost": {"value": str(price)}, "lineItemFulfillmentInstructions": {"shipByDate": by}}]}
+    assert post_page.must_track(o(25), 20) and post_page.must_track(o(5, "UK_RoyalMailTracked"), 20)
+    assert not post_page.must_track(o(5), 20)
+    todo = post_page.to_post([o(5, by="2026-12-17"), o(6, ful="FULFILLED"), o(7, by="2026-12-15")])
+    assert [post_page.post_by(x) for x in todo] == ["2026-12-15", "2026-12-17"]
 
 
 if __name__ == "__main__":

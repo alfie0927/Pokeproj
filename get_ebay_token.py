@@ -17,7 +17,8 @@ import requests
 
 SECRETS = Path(__file__).resolve().parent / ".streamlit" / "secrets.toml"
 SCOPES = " ".join(["https://api.ebay.com/oauth/api_scope"] + [
-    "https://api.ebay.com/oauth/api_scope/" + s for s in ("sell.inventory", "sell.account", "sell.fulfillment")])
+    "https://api.ebay.com/oauth/api_scope/" + s for s in ("sell.inventory", "sell.account", "sell.fulfillment",
+                                                         "sell.finances", "sell.analytics.readonly")])
 
 
 def set_secret(text, key, value):

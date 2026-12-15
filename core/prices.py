@@ -604,41 +604,195 @@ def net_share(due, post_cost, line_total, order_total):
     return round((due - post_cost) * line_total / (order_total or 1.0), 2)
 
 
-def sync_own_sales(since=None):
-    """Your own eBay orders for cards listed through this app -> sales (source 'own'), and each sold draft gets
-    sold_gross (item price) and sold_net: its share of what eBay pays you (after eBay's fees and any refund, buyer's
-    postage included) minus your posting cost (Settings). Returns rows added. since=None: since the last sync."""
+def _gbp(x):
+    return float((x or {}).get("value", 0) or 0)
+
+
+def outcome(order, line, returns=(), inquiries=()):
+    """Pure. What became of one sold line. returns / inquiries: eBay's Post-Order records for your items.
+    -> (kind, refund £ to the buyer, refund time (ISO) or None, open case or None), kind one of
+      pending    not paid yet (not a sale yet)
+      sold       paid, nothing refunded
+      part       part of it refunded (the card is gone, you keep the rest)
+      cancelled  cancelled before you posted it: the card is still with you
+      returned   sent back and refunded: the card is back with you
+      gone       fully refunded but the card isn't coming back (not received, refunded without a return, or
+                 cancelled after it was posted)
+    An open return or not-received claim on a paid line stays 'sold' with the case returned for the Open cases list."""
+    item = str(line.get("legacyItemId") or "")
+    line_ref = sum(_gbp(r.get("amount")) for r in line.get("refunds") or [])
+    dates = [r.get("refundDate") or "" for r in (order.get("paymentSummary") or {}).get("refunds") or []]
+    when = max((d for d in dates if d), default=None)
+    pay = order.get("orderPaymentStatus")
+    cancelled = (order.get("cancelStatus") or {}).get("cancelState") == "CANCELED"
+    gross = _gbp(line.get("total")) or _gbp(line.get("lineItemCost"))
+    created = (order.get("creationDate") or "")[:10]
+    ret = [r for r in returns if str(((r.get("creationInfo") or {}).get("item") or {}).get("itemId")) == item
+           and ((r.get("creationInfo") or {}).get("creationDate") or {}).get("value", "")[:10] >= created]
+    inq = [i for i in inquiries if str(i.get("itemId")) == item
+           and (i.get("creationDate") or {}).get("value", "")[:10] >= created]
+    full = pay == "FULLY_REFUNDED" or (line_ref and line_ref >= gross - 0.01)
+    if full or cancelled:
+        if cancelled and order.get("orderFulfillmentStatus") == "NOT_STARTED":
+            return "cancelled", line_ref, when, None
+        if any(r.get("state") == "CLOSED" for r in ret) and not inq:
+            return "returned", line_ref, when, None
+        return "gone", line_ref, when, None
+    if pay not in (None, "PAID", "PARTIALLY_REFUNDED"):
+        return "pending", 0.0, None, None
+    case = next(({"kind": "return", "state": r.get("status") or r.get("state"),
+                  "respond_by": (((r.get("sellerResponseDue") or {}).get("respondByDate") or {}).get("value") or "")[:10],
+                  "amount": _gbp((r.get("sellerTotalRefund") or {}).get("estimatedRefundAmount"))}
+                 for r in ret if r.get("state") != "CLOSED"), None) or \
+        next(({"kind": "not received", "state": i.get("inquiryStatusEnum"),
+               "respond_by": ((i.get("respondByDate") or {}).get("value") or "")[:10],
+               "amount": _gbp(i.get("claimAmount"))} for i in inq if i.get("inquiryStatusEnum") != "CLOSED"), None)
+    if line_ref:
+        return "part", line_ref, when, case
+    return "sold", 0.0, None, case
+
+
+def paid_out(txns):
+    """Pure. From eBay's payout records for an order: (what you were paid for it after fees, refunds and fee
+    credits, the return-label charges). Return labels are kept apart: they go in the note, not the sold figure."""
+    sign = lambda t: _gbp(t.get("amount")) * (-1 if t.get("bookingEntry") == "DEBIT" else 1)
+    label = -sum(sign(t) for t in txns if t.get("transactionType") == "SHIPPING_LABEL")
+    return round(sum(sign(t) for t in txns if t.get("transactionType") != "SHIPPING_LABEL"), 2), round(label, 2)
+
+
+def _finances(order_id):
+    """paid_out() for an order, or None without the sell.finances sign-in (asked once per run) or records."""
+    global _fin_ok
+    if _fin_ok is False:
+        return None
+    try:
+        txns = ebay.transactions(order_id)
+        _fin_ok = True
+        return paid_out(txns) if txns else None
+    except ebay.EbayError as e:
+        if "403" in str(e) or "scope" in str(e).lower() or "nsufficient" in str(e):
+            _fin_ok = False
+        return None
+
+
+_fin_ok = None
+
+
+def line_net(order, line, post_cost):
+    """Pure. One line's share of what eBay paid you for the order before any refund (net_share), less this line's
+    share of what the refunds took back. totalDueSeller is already after refunds, so they're added back first."""
+    pay = order.get("paymentSummary") or {}
+    pay_ref = sum(_gbp(r.get("amount")) for r in pay.get("refunds") or [])
+    total = _gbp((order.get("pricingSummary") or {}).get("total")) or 1.0
+    share = net_share(_gbp(pay.get("totalDueSeller")) + pay_ref, post_cost, _gbp(line.get("total")) or _gbp(line.get("lineItemCost")), total)
+    refs = [sum(_gbp(r.get("amount")) for r in li.get("refunds") or []) for li in order.get("lineItems") or []]
+    mine = sum(_gbp(r.get("amount")) for r in line.get("refunds") or [])
+    return round(share - (pay_ref * mine / sum(refs) if sum(refs) else 0), 2)
+
+
+NOTE = {"part": "Part refund £{r:.2f}, {d}", "cancelled": "Order cancelled {d}",
+        "returned": "Returned, refunded £{r:.2f}, {d}", "gone": "{why}, refunded £{r:.2f}, {d}"}
+
+
+def _day(iso):
+    """'2026-12-14T09:00:00.000Z' -> '14 Dec'."""
+    try:
+        t = datetime.fromisoformat(str(iso)[:10])
+        return f"{t.day} {t:%b}"
+    except ValueError:
+        return ""
+
+
+def sync_own_sales(days=90):
+    """Your own eBay orders for cards listed through this app, re-read every time (any order changed in the last
+    `days`), so a refund, return or cancellation after the sale is picked up too. Each sold draft gets sold_gross,
+    sold_net (its share of what eBay pays you, minus your posting cost; 0 for a card that's gone after a refund),
+    order_id, line_id, outcome and note. A card that came back (cancelled before posting, or returned) has its sale
+    taken off: sold_* removed, `back` set (cancelled: relisted by relist_due; returned: you check it first).
+    sales rows (source 'own') follow. Returns the number of changed drafts."""
     import json
-    since = since or db.setting("own_synced_at") or (datetime.now(timezone.utc) - timedelta(days=90)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-    drafts = {f"PP-{r['id']}": (r["id"], json.loads(r["data_json"]))
-              for r in db.q("SELECT id, data_json FROM drafts WHERE status IN ('posted', 'ended')")}
-    rows, now, post_cost = [], datetime.now(timezone.utc), float(db.setting("postage_cost") or 0)
-    for o in ebay.orders(since):
-        if (o.get("cancelStatus") or {}).get("cancelState") == "CANCELED" or o.get("orderPaymentStatus") not in (None, "PAID"):
-            continue
-        pay = o.get("paymentSummary") or {}
-        due = float((pay.get("totalDueSeller") or {}).get("value", 0)) -             sum(float((r.get("amount") or {}).get("value", 0)) for r in pay.get("refunds") or [])
-        total = float(((o.get("pricingSummary") or {}).get("total") or {}).get("value", 0)) or 1.0
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    drafts = {f"PP-{r['id']}": (r["id"], r["status"], json.loads(r["data_json"]))
+              for r in db.q("SELECT id, status, data_json FROM drafts WHERE status IN ('posted', 'ended')")}
+    orders = sorted(ebay.orders(since, modified=True), key=lambda o: o.get("creationDate") or "")
+    try:
+        rets, inqs = ebay.returns(since), ebay.inquiries(since)
+    except ebay.EbayError:
+        rets, inqs = [], []      # Post-Order down: sales still recorded, refund kinds fall back to 'gone'
+    latest = {}                  # sku -> (order, line): the newest order for a card wins (relisted, sold again)
+    for o in orders:
         for li in o.get("lineItems", []):
-            did, d = drafts.get(li.get("sku"), (None, None))
-            if not d:
-                continue
-            gross = float(li["lineItemCost"]["value"])
-            d.update(sold_gross=gross, sold_at=o["creationDate"][:10],
-                     sold_net=net_share(due, post_cost, float((li.get("total") or {}).get("value", gross)), total))
-            db.run("UPDATE drafts SET data_json=? WHERE id=?", (json.dumps(d), did))
+            if li.get("sku") in drafts:
+                latest[li["sku"]] = (o, li)
+                if outcome(o, li, rets, inqs)[0] in ("cancelled", "returned", "gone"):   # never a market sale
+                    db.run("DELETE FROM sales WHERE item_id=?", (li["lineItemId"],))
+    global _fin_ok
+    _fin_ok = None
+    post_cost, now, changed, rows = float(db.setting("postage_cost") or 0), datetime.now(timezone.utc), 0, []
+    relist_since = db.setting("relist_since")
+    if not relist_since:         # cancellations from before this existed are yours to check (List page)
+        relist_since = now.strftime("%Y-%m-%dT%H:%M:%S")
+        db.set_setting("relist_since", relist_since)
+    for sku, (o, li) in latest.items():
+        did, status, d = drafts[sku]
+        before = json.dumps(d, sort_keys=True)
+        kind, ref, when, case = outcome(o, li, rets, inqs)
+        if kind == "pending":
+            continue
+        sold_at = o["creationDate"][:10]
+        if d.get("line_id") not in (None, li["lineItemId"]):   # sold again after coming back: a new sale
+            for k in ("outcome", "note", "refund", "refund_at", "case", "back", "sold_was"):
+                d.pop(k, None)
+        d.update(order_id=o["orderId"], line_id=li["lineItemId"], outcome=kind)
+        d.pop("case", None)
+        if case:
+            d["case"] = case
+        why = "Not received" if any(str(i.get("itemId")) == str(li.get("legacyItemId")) for i in inqs) else \
+            ("Cancelled after posting" if (o.get("cancelStatus") or {}).get("cancelState") == "CANCELED" else "Refunded, card not returned")
+        fin = _finances(o["orderId"])   # exact payout (fees, credits, return labels) when signed in for it
+        if kind in ("part", "cancelled", "returned", "gone"):
+            d.update(refund=round(ref, 2), refund_at=(when or "")[:10] or None, note=NOTE[kind].format(r=ref, d=_day(when), why=why))
+            if fin and fin[1]:
+                d["return_label"] = fin[1]
+                d["note"] += f", return label £{fin[1]:.2f}"
+        else:
+            for k in ("refund", "refund_at", "note"):
+                d.pop(k, None)
+        old_net = d.get("sold_net")
+        gross = float(li["lineItemCost"]["value"])
+        if kind in ("cancelled", "returned"):
+            if old_net is not None:
+                d.setdefault("sold_was", []).append(old_net)
+            for k in ("sold_gross", "sold_net", "sold_at"):
+                d.pop(k, None)
+            if not d.get("back"):
+                auto = kind == "cancelled" and (when or sold_at) >= relist_since
+                d["back"] = {"kind": kind, "at": (when or sold_at)[:10], "relist": "auto" if auto else "check"}
+            db.run("DELETE FROM sales WHERE item_id=?", (li["lineItemId"],))
+            if d.get("inventory_id"):
+                db.run("UPDATE inventory SET status='listed', sold_price=NULL, sold_at=NULL WHERE id=?", (d["inventory_id"],))
+        else:
+            share = (_gbp(li.get("total")) or gross) / (_gbp((o.get("pricingSummary") or {}).get("total")) or 1.0)
+            net = 0.0 if kind == "gone" else round((fin[0] - post_cost) * share, 2) if fin else line_net(o, li, post_cost)
+            if old_net is not None and abs(old_net - net) > 0.005:
+                d.setdefault("sold_was", []).append(old_net)
+            d.update(sold_gross=gross, sold_at=sold_at, sold_net=net)
             if d.get("inventory_id"):
                 from . import inventory
-                inventory.mark_sold(d["inventory_id"], gross, o["creationDate"][:10])
-            if not d.get("card_key"):
-                continue
-            b = f"{d['grader']} {d['grade']}" if d.get("graded") else ("Raw" if (d.get("condition") or "NM") == "NM" else "Raw played")
-            ship = float(((li.get("deliveryCost") or {}).get("shippingCost") or {}).get("value", 0))
-            rows.append((li["lineItemId"], d["card_key"], b, li.get("title") or d.get("title"), gross,
-                         ship, o["creationDate"][:10], ebay.listing_url(li.get("legacyItemId", "")), now.isoformat(), "own", 0))
+                inventory.mark_sold(d["inventory_id"], net, sold_at)
+            if kind == "gone":
+                db.run("DELETE FROM sales WHERE item_id=?", (li["lineItemId"],))
+            elif d.get("card_key"):
+                b = f"{d['grader']} {d['grade']}" if d.get("graded") else ("Raw" if (d.get("condition") or "NM") == "NM" else "Raw played")
+                ship = float(((li.get("deliveryCost") or {}).get("shippingCost") or {}).get("value", 0))
+                rows.append((li["lineItemId"], d["card_key"], b, li.get("title") or d.get("title"), gross,
+                             ship, sold_at, ebay.listing_url(li.get("legacyItemId", "")), now.isoformat(), "own", 0))
+        if json.dumps(d, sort_keys=True) != before:
+            db.run("UPDATE drafts SET data_json=? WHERE id=?", (json.dumps(d), did))
+            changed += 1
     db.many(SALE_INSERT, rows)
     db.set_setting("own_synced_at", now.strftime("%Y-%m-%dT%H:%M:%S.000Z"))
-    return len(rows)
+    return changed
 
 
 # "2x", "x25", "2-pack", "twin pack": several products in one listing

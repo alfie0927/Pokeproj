@@ -117,7 +117,7 @@ class Watcher:
             return []
         done, ids = listing.import_pairs(
             [(new[f][0], new[b][0]) for f, b in pairs],
-            strategy or db.setting("strategy"), float(pct if pct is not None else db.setting("pct_below")),
+            strategy or db.setting("strategy"), float(pct if pct is not None else listing.default_pct(strategy or db.setting("strategy"))),
             bool(db.setting("sheet_add")) if to_sheet is None else to_sheet)
         rows = [(new[i][3], new[i][0].name, new[i][1], new[i][2], did, now)
                 for (f, b), did in zip(pairs, ids) for i in (f, b)]

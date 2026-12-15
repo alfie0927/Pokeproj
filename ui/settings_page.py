@@ -16,7 +16,10 @@ def page():
     with st.form("prefs", border=True):
         c1, c2, c3 = st.columns(3)
         vals = {
-            "pct_below": c1.number_input("Default X % below", 0.0, 90.0, float(db.setting("pct_below"))),
+            "start_pct": c1.number_input("New listings start at % of market", 50.0, 200.0, float(db.setting("start_pct")),
+                                         5.0, help="100 = market, 110 = 10 % above. The weekly steps then take it to market "
+                                                   "after a week and lower it from there."),
+            "pct_below": c1.number_input("'Cheapest listing' pricing: X % below", 0.0, 90.0, float(db.setting("pct_below"))),
             "postage": c1.number_input("Postage you charge buyers £", 0.0, 50.0, float(db.setting("postage")),
                                        help="Match your eBay postage policy (0 for free postage). Suggested prices "
                                             "compare totals, so this is taken off the suggested item price."),
@@ -41,13 +44,12 @@ def page():
                                                   "the cards you list (about 10 searches a card)."),
             "postcode": c3.text_input("Item location postcode", db.setting("postcode")),
             "best_offer": c2.toggle("Best Offer on new listings", bool(db.setting("best_offer")),
-                                    help="eBay answers offers for you using the two figures below. Applies to cards "
-                                         "posted from now on; live listings are not changed."),
-            "bo_accept_pct": c2.number_input("Auto-accept offers from % of price", 1.0, 99.0,
-                                             float(db.setting("bo_accept_pct")), 1.0),
-            "bo_decline_pct": c2.number_input("Auto-decline offers under % of price", 0.0, 98.0,
-                                              float(db.setting("bo_decline_pct")), 1.0,
-                                              help="Offers in between wait for you in Seller Hub. 0 = never auto-decline."),
+                                    help="Applies to cards posted from now on."),
+            "bo_answer_pct": c2.number_input("Accept offers from % of price, decline the rest", 50.0, 99.0,
+                                             float(db.setting("bo_answer_pct")), 1.0,
+                                             help="eBay answers every offer straight away, so none expire waiting for "
+                                                  "you. Never under your profit floor. Live listings are updated in "
+                                                  "the next morning run."),
             "stale_days": c2.number_input("Flag live listings unsold after (days)", 1, 365,
                                           int(db.setting("stale_days"))),
         }
@@ -159,9 +161,11 @@ def page():
             if v != float(db.setting(key)):
                 db.set_setting(key, v)
         auto = f4.toggle("Weekly price drops & offers", bool(db.setting("watcher_offers_auto")),
-                         help="Each morning, a listing unsold for a week gets its eBay price lowered 5 %, after two weeks "
-                              "another 5 %, after three weeks watchers get an offer 5 % off, after four weeks 10 % off, "
-                              "then 10 % off every week. Off: nothing happens by itself; List cards has a button.")
+                         help="Each morning, cards listed from 15 Dec 2026 (they start at 100 % of market): unsold after "
+                              "a week -> set to that day's market; two weeks -> 5 % lower; three weeks -> another 5 %; "
+                              "from four weeks watchers get an offer 5 % off every week. Cards listed before: 5 % lower "
+                              "after one and two weeks, watchers offered 5 % off after three, then 10 % off every week. "
+                              "Off: nothing happens by itself; List cards has a button.")
         if auto != bool(db.setting("watcher_offers_auto")):
             db.set_setting("watcher_offers_auto", auto)
         t1, t2 = st.columns(2)
@@ -173,6 +177,17 @@ def page():
         days = t2.number_input("…days after they buy", 1, 25, int(db.setting("thank_after_days")), 1, key="set_thank_days")
         if days != int(db.setting("thank_after_days")):
             db.set_setting("thank_after_days", days)
+        u1, u2 = st.columns(2)
+        fb = u1.toggle("Leave buyers positive feedback", bool(db.setting("feedback_auto")),
+                       help="The morning run leaves each buyer positive feedback once they've paid. Not for orders "
+                            "that were cancelled, refunded or have an open return or not-received claim.")
+        if fb != bool(db.setting("feedback_auto")):
+            db.set_setting("feedback_auto", fb)
+        ma = u2.toggle("Alert me to buyer questions", bool(db.setting("message_alerts")),
+                       help="Checked every 15 minutes while the app runs: a Windows notification for each new "
+                            "unanswered question. The app never answers for you.")
+        if ma != bool(db.setting("message_alerts")):
+            db.set_setting("message_alerts", ma)
         b, m = float(db.setting("buy_pct")), float(db.setting("min_profit_pct"))
         st.caption(f"Floor now: **{b:g} % of market + {m:g} % = {b * (1 + m / 100):.0f} % of market** "
                    "for cards without a recorded cost.")

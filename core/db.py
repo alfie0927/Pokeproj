@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS auctions (
   rarity TEXT, era TEXT, title TEXT, bid REAL, bids INTEGER, postage REAL, market REAL, basis TEXT, ratio REAL,
   max_bid REAL, image TEXT, url TEXT, end_at TEXT, location TEXT, status TEXT DEFAULT 'new');
 CREATE TABLE IF NOT EXISTS thanked (order_id TEXT PRIMARY KEY, buyer TEXT, at TEXT);
+CREATE TABLE IF NOT EXISTS feedback_left (line_id TEXT PRIMARY KEY, order_id TEXT, at TEXT);
 CREATE TABLE IF NOT EXISTS inventory (
   id INTEGER PRIMARY KEY, card_key TEXT, name TEXT, set_name TEXT, number TEXT, bucket TEXT, image TEXT,
   source_url TEXT, cost REAL, bought_at TEXT, status TEXT DEFAULT 'owned', draft_id INTEGER, sold_price REAL,
@@ -81,7 +82,8 @@ MIGRATIONS = ["ALTER TABLE sales ADD COLUMN source TEXT DEFAULT 'soldcomps'",
 
 DEFAULTS = {
     "strategy": "market",          # market | lowest
-    "pct_below": 5.0,
+    "pct_below": 5.0,              # 'lowest' strategy: X % under the cheapest same-condition listing
+    "start_pct": 100.0,            # 'market' strategy: new listings start at this % of market (listing.PLANS[2])
     "postage": 0.0,                # £ you charge buyers; deducted so totals compare fairly
     "tracked_policy": "",          # optional 2nd postage policy (e.g. Tracked 48), used from tracked_over up
     "tracked_over": 20.0, "postage_tracked": 0.0,
@@ -103,13 +105,13 @@ DEFAULTS = {
     "deal_min_market": 5.0,       # ...and only cards worth at least this much (skips £2 commons)
     "buy_pct": 80.0,               # you buy at this % of market (cost basis when Inventory has no cost)
     "min_profit_pct": 5.0,         # never price, mark down or accept an offer under cost + this %
-    "watcher_offer_pct": 5.0,      # % off offered to watchers of a listing (never under the floor)
-    "watcher_offers_auto": True,   # daily job: weekly price drops and watcher offers (listing.STEPS)
+    "watcher_offers_auto": True,   # daily job: weekly price drops and watcher offers (listing.PLANS)
     "best_offer": True,           # new listings accept offers; eBay answers them automatically (below)
-    "bo_accept_pct": 92.0,         # ...accept offers at or above this % of your price
-    "bo_decline_pct": 80.0,        # ...decline offers under this %; in between you decide in Seller Hub
+    "bo_answer_pct": 90.0,         # ...eBay accepts offers at or above this % of your price, declines the rest
     "thank_buyers_auto": True,     # daily job messages each buyer: thanks + please leave feedback
     "thank_after_days": 7,         # ...this many days after they bought
+    "feedback_auto": True,         # daily job: positive feedback for each buyer once they've paid
+    "message_alerts": True,        # Windows notification for new unanswered buyer questions
     "stale_days": 14,             # Live on eBay: flag listings unsold after this many days
     "sheet_auto": True, "sheet_add": False, "label_auto": False, "return_address": "",
     "watch_folder": "",                # iCloud shared album folder for watch_photos.py (blank = find it)            # update the Excel workbook after posting, price pushes and sales
