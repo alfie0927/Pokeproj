@@ -52,8 +52,15 @@ def priced(strategy, pct, market, lowest_total, floor=None):
     price, used, warn = target_price(strategy, pct, market, lowest_total, letter[1], floor)
     if price is not None and ebay.postage_for(price) != letter:
         p2 = target_price(strategy, pct, market, lowest_total, ebay.postage_for(price)[1], floor)[0]
-        price = p2 if ebay.postage_for(p2) != letter else round(float(db.setting("tracked_over")) - 0.01, 2)
-    return price, used, warn
+        if ebay.postage_for(p2) != letter:
+            price = p2
+        elif price >= float(db.setting("tracked_over")):   # tracked postage off drops it under the line: letter, just under
+            price = round(float(db.setting("tracked_over")) - 0.01, 2)   # (cheap-card side: keeps the letter-based price)
+    ruled = cheapest_rule(price, lowest_total, floor)
+    if ruled != price:
+        warn = (f"Under £{float(db.setting('cheap_under')):g}: 1p under the cheapest copy (£{lowest_total:.2f} with postage)"
+                + (", held at your profit floor" if floor and ruled == floor else ""))
+    return ruled, used, warn
 
 
 def warnings(price, market, stats, read, matched):
@@ -134,6 +141,61 @@ def cost_of(d):
     return got[0]["cost"] if got and got[0]["cost"] else None
 
 
+def lowest_for(d):
+    """The cheapest other seller's copy of a draft's card in the same condition (ebay.lowest_listing), or None."""
+    first, lang = d["name"].split(" ")[0], d["language"]
+    stamp, sealed, rev = bool(d.get("stamp")), bool(d.get("sealed")), d.get("variant") == "reverse_holo"
+    return ebay.lowest_listing(f"{d['name']} {d['number'].split('/')[0]}" + prices.lang_word(lang)
+                               + (" pokemon center" if stamp else "") + (" sealed" if sealed else "")
+                               + (" reverse holo" if rev else ""),
+                               lambda t: prices.title_ok(t, [first], number=d["number"], lang=lang, stamp=stamp,
+                                                         sealed=sealed, reverse=rev),
+                               d["grader"] if d["graded"] else None, d["grade"], d["condition"] or "NM")
+
+
+def cheapest_rule(price, lowest_total, floor, ceiling=None):
+    """Pure-ish (reads Settings). Your rule for cards under `cheap_under` (they go on the cheap-card postage policy):
+    1p under the cheapest other copy, postage included, but never under the floor (cost + 5 %) or eBay's £0.99,
+    and never above `ceiling` (default: the price as it is). No floor known (no cost, no market): never lowered.
+    Off until a cheap-card policy is chosen in Settings."""
+    if price is None or lowest_total is None or not db.setting("cheap_policy") \
+            or price >= float(db.setting("cheap_under")):
+        return price
+    target = round(lowest_total - 0.01 - float(db.setting("postage_cheap")), 2)
+    return max(min(target, price if ceiling is None else ceiling), price if floor is None else floor, MIN_PRICE)
+
+
+def cheapest_under(send=False):
+    """Morning job: every live card under `cheap_under` kept 1p under today's cheapest other copy (cheapest_rule),
+    up to its market price when the cheaper copies have gone. One eBay search per card. -> (changes, errors)."""
+    if not db.setting("cheap_policy"):
+        return [], []
+    under, changes, errors = float(db.setting("cheap_under")), [], []
+    for r in db.q("SELECT id, data_json FROM drafts WHERE status='posted' AND listing_id IS NOT NULL"):
+        d = json.loads(r["data_json"])
+        price = float(d.get("price") or 0)
+        if not price or price >= under or d.get("lot"):
+            continue
+        try:
+            low = lowest_for(d)
+        except ebay.EbayError as e:
+            errors.append(f"#{r['id']}: {e}")
+            if "allowance" in str(e):
+                break
+            continue
+        floor = d.get("profit_floor") or profit_floor(d.get("market"), cost_of(d))
+        new = cheapest_rule(price, low and low["total"], floor, max(price, min(d.get("market") or 0, under - 0.01)))
+        if abs(new - price) < 0.005:
+            continue
+        changes.append((r["id"], d.get("title"), price, new))
+        if send:
+            try:
+                update_live_price(r["id"], new)
+            except Exception as e:
+                errors.append(f"#{r['id']}: {e}")
+    return changes, errors
+
+
 def price_draft(d, strategy, pct):
     """(Re)compute market, lowest listing and price for a draft dict in place.
     Market = median eBay sold price without postage, as pokepulse quotes it (prices.sold_item_market, 3+ tracked
@@ -152,11 +214,7 @@ def price_draft(d, strategy, pct):
     stamp, sealed = bool(d.get("stamp")), bool(d.get("sealed"))   # stamped / still-sealed / reverse holo copies: priced
     rev = d.get("variant") == "reverse_holo"                         # only off listings like them, never the plain card's
     special = stamp or sealed or rev                                 # stored data
-    low = pool.submit(ebay.lowest_listing, f"{d['name']} {d['number'].split('/')[0]}" + prices.lang_word(lang)
-                      + (" pokemon center" if stamp else "") + (" sealed" if sealed else "") + (" reverse holo" if rev else ""),
-                      lambda t: prices.title_ok(t, [first], number=d["number"], lang=lang, stamp=stamp, sealed=sealed,
-                                                reverse=rev),
-                      d["grader"] if d["graded"] else None, d["grade"], d["condition"] or "NM")
+    low = pool.submit(lowest_for, d)
     pool.shutdown(wait=False)
     if card_key and not special:
         try:

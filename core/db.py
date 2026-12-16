@@ -55,6 +55,12 @@ CREATE TABLE IF NOT EXISTS auctions (
   max_bid REAL, image TEXT, url TEXT, end_at TEXT, location TEXT, status TEXT DEFAULT 'new');
 CREATE TABLE IF NOT EXISTS thanked (order_id TEXT PRIMARY KEY, buyer TEXT, at TEXT);
 CREATE TABLE IF NOT EXISTS feedback_left (line_id TEXT PRIMARY KEY, order_id TEXT, at TEXT);
+-- one row per live listing per morning (core/traffic.py): what its numbers were, for core/insights.py
+CREATE TABLE IF NOT EXISTS traffic_daily (day TEXT, listing_id TEXT, seen INTEGER, views INTEGER, watchers INTEGER,
+  price REAL, PRIMARY KEY (day, listing_id));
+-- each live listing's place in eBay's Best Match search for its card, once a day (core/rank.py)
+CREATE TABLE IF NOT EXISTS rank_daily (day TEXT, listing_id TEXT, query TEXT, rank INTEGER, total INTEGER,
+  cheaper_above INTEGER, price REAL, PRIMARY KEY (day, listing_id));
 CREATE TABLE IF NOT EXISTS inventory (
   id INTEGER PRIMARY KEY, card_key TEXT, name TEXT, set_name TEXT, number TEXT, bucket TEXT, image TEXT,
   source_url TEXT, cost REAL, bought_at TEXT, status TEXT DEFAULT 'owned', draft_id INTEGER, sold_price REAL,
@@ -87,6 +93,8 @@ DEFAULTS = {
     "postage": 0.0,                # £ you charge buyers; deducted so totals compare fairly
     "tracked_policy": "",          # optional 2nd postage policy (e.g. Tracked 48), used from tracked_over up
     "tracked_over": 20.0, "postage_tracked": 0.0,
+    "cheap_policy": "",            # optional cheaper postage policy for cards under cheap_under (page 1 in search)
+    "cheap_under": 5.0, "postage_cheap": 0.99,
     "stale_hours": 24,            # asking-price snapshots (free)
     "sold_stale_hours": 168,      # SoldComps sold comps (free tier is small)
     "eur_gbp": 0.85,               # Cardmarket EU reference only (shown, never used for prices)

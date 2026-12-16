@@ -29,6 +29,12 @@ def page():
             "postage_tracked": c1.number_input("Tracked postage you charge buyers £", 0.0, 50.0,
                                                float(db.setting("postage_tracked")),
                                                help="Match the price in your tracked postage policy."),
+            "cheap_under": c1.number_input("Use the cheap-card policy under item price £", 0.0, 1000.0,
+                                           float(db.setting("cheap_under")), 0.5,
+                                           help="Only if a cheap-card postage policy is chosen under eBay business policies."),
+            "postage_cheap": c1.number_input("Cheap-card postage you charge buyers £", 0.0, 50.0,
+                                             float(db.setting("postage_cheap")),
+                                             help="Match the price in your cheap-card postage policy."),
             "ebay_username": c1.text_input("Your eBay username", db.setting("ebay_username"),
                                            help="Your own listings are excluded from 'cheapest listing'."),
             "stale_hours": c3.number_input("Refresh asking prices after (hours)", 1, 720, int(db.setting("stale_hours"))),
@@ -82,11 +88,18 @@ def page():
                                        index=next((i for i, n in enumerate(tracked_opts) if pol["fulfillment"].get(n) == cur), 0),
                                        help="Optional. Listings at or above the price set under Pricing & listing "
                                             "defaults use this policy; cheaper ones use Postage above.")
+                cur = db.setting("cheap_policy")
+                cheap = st.selectbox(f"Cheap-card postage, under £{float(db.setting('cheap_under')):g}", tracked_opts,
+                                     index=next((i for i, n in enumerate(tracked_opts) if pol["fulfillment"].get(n) == cur), 0),
+                                     help="Optional. Cheaper postage for cards under the price set under Pricing & "
+                                          "listing defaults, so they rank higher in search. The morning job moves "
+                                          "live listings onto it.")
                 if st.form_submit_button("Use these policies"):
                     for kind, n in picks.items():
                         if n:
                             db.set_setting(f"{kind}_policy", pol[kind][n])
                     db.set_setting("tracked_policy", pol["fulfillment"].get(tracked, ""))
+                    db.set_setting("cheap_policy", pol["fulfillment"].get(cheap, ""))
                     st.success("Saved")
     with c2.container(border=True):
         st.markdown("**Item location & account**")

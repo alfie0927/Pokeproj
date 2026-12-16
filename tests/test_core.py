@@ -80,6 +80,26 @@ def test_tracked_postage():
     assert pr(40.0) == 36.5                                               # 40 - 3.50 tracked
     assert pr(22.0) == 19.99                  # 22-3.50 = 18.50 drops under the line: letter, just under it
     assert listing.priced("market", 0, None, None)[0] is None
+    db.set_setting("cheap_policy", "CHEAP")                              # cheap-card policy under £5 at £0.99
+    assert ebay.postage_for(4.99) == ("CHEAP", 0.99) and ebay.postage_for(5.0) == ("LETTER", 1.55)
+    assert ebay.postage_for(None) == ("LETTER", 1.55)
+    assert pr(4.0) == 3.01                    # 4 - 0.99 cheap postage (no floor known: the rule never lowers)
+    assert pr(6.0) == 4.45                    # 6-1.55 = 4.45 is cheap-card side; 6-0.99 = 5.01 isn't: keeps 4.45
+    db.set_setting("postage_cheap", 0.0)                                  # free postage on cards under £5
+    cr = listing.cheapest_rule
+    assert cr(3.00, 2.50, 1.00) == 2.49                                   # 1p under the cheapest copy
+    assert cr(3.00, 2.50, 2.80) == 2.80                                   # never under the floor
+    assert cr(3.00, 0.50, 0.50) == 0.99                                   # never under eBay's lowest price
+    assert cr(2.00, 4.00, 1.00) == 2.00                                   # already cheapest: listing price kept
+    assert cr(2.00, 4.00, 1.00, ceiling=3.50) == 3.50                     # morning job: back up to market
+    assert cr(6.00, 2.50, 1.00) == 6.00                                   # £5 and over: rule doesn't apply
+    assert cr(3.00, None, 1.00) == 3.00                                   # no other copy found
+    assert cr(3.00, 1.50, None) == 3.00                                   # no floor known: never lowered
+    assert cr(2.00, 4.00, None, ceiling=3.50) == 3.50                     # ...but may rise back to market
+    assert listing.priced("market", 0, 3.0, 2.50, 1.0)[0] == 2.49         # a new listing follows the rule too
+    db.set_setting("cheap_policy", "")
+    assert cr(3.00, 2.50, 1.00) == 3.00                                   # off without a cheap-card policy
+    assert pr(22.0) == 19.99
 
 
 def test_draft_save_keeps_typed_price():
@@ -1540,6 +1560,100 @@ def test_after_sale_pages():
     assert not post_page.must_track(o(5), 20)
     todo = post_page.to_post([o(5, by="2026-12-17"), o(6, ful="FULFILLED"), o(7, by="2026-12-15")])
     assert [post_page.post_by(x) for x in todo] == ["2026-12-15", "2026-12-17"]
+
+
+def test_shop_statistics():
+    """What sells, what the numbers on an unsold listing show, and the comparison with other sellers."""
+    import datetime
+    from core import insights, traffic
+    today = datetime.date(2026, 12, 15)
+    row = lambda i, status, d: insights.card_row(i, status, str(i), "2026-12-01 10:00:00", d, today)
+    sold = row(1, "ended", {"posted_at": "2026-12-01", "sold_at": "2026-12-03", "sold_gross": 12.0, "outcome": "sold",
+                            "card_id": "sv08-123", "rarity": "Illustration Rare", "condition": "NM", "name": "Pikachu"})
+    assert sold["sold"] and sold["days"] == 2 and sold["Price"] == "£10 to £20" and sold["Era"] == "Scarlet & Violet"
+    live = row(2, "posted", {"posted_at": "2026-12-10", "price": 3.0, "language": "ja", "card_id": "SV2a-1", "graded": True,
+                             "grader": "PSA", "grade": 10})
+    assert not live["sold"] and live["live"] and live["days"] == 5 and live["Era"] == "Japanese" and live["Condition"] == "Graded"
+    assert row(3, "ended", {"posted_at": "2026-12-01", "sold_at": "2026-12-02", "sold_gross": 5, "outcome": "returned"}) is None
+    assert row(4, "ended", {"posted_at": "2026-12-01"}) is None                      # taken down unsold
+    # sold within a week: True / False once a week has passed / None while it's too new to say
+    assert insights.known(sold, 7) is True and insights.known(live, 7) is None
+    assert insights.known({**live, "days": 9}, 7) is False and insights.known({**sold, "days": 9}, 7) is False
+
+    card = lambda sold, days, rarity: {"sold": sold, "days": days, "Rarity": rarity, "Price": None, "Condition": None,
+                                       "Era": None, "Set": None, "Pokémon": None}
+    cards = [card(True, 2, "Holo")] * 18 + [card(False, 20, "Holo")] * 2 + [card(True, 3, "Common")] * 4 \
+        + [card(False, 20, "Common")] * 26 + [card(False, 3, "Common")] * 5 + [card(True, 1, "Promo")] * 3
+    p = insights.patterns(cards)
+    assert (p["listed"], p["sold"]) == (53, 25)                                      # the 5 new cards don't count yet
+    by = {r["group"]: r for r in p["rows"]}
+    assert set(by) == {"Holo", "Common"}                                             # 3 promos: too few to say
+    assert by["Holo"]["rate"] == 0.9 and by["Holo"]["z"] >= 2 and by["Common"]["z"] <= -2 and by["Holo"]["days"] == 2
+    assert insights.findings(cards)[0].startswith("Holo (rarity): 90% sold within a week against 21%")
+    first, second, later = insights.age_rates([card(True, 0, ""), card(True, 10, ""), card(False, 21, "")])
+    assert (first[1], second[1], later[1]) == (1, 1, 0) and first[2] == round((0.5 + 7 + 7) / 7, 1) and later[3] == 0
+
+    # the sign on an unsold listing and what it shows
+    r = lambda **c: insights.reading({"price": 10.0, "market": 10.0, "cheaper": 0, "others": 10, **c})[0]
+    assert r(watchers=2, cheaper=6) == "Looked at, cheaper elsewhere"
+    assert r(watchers=1, price=11.0) == "Looked at, over market" and r(views=20) == "Looked at, fairly priced"
+    assert r(seen=40, views=1) == "Hardly shown in search" and r(seen=2000, views=4) == "Shown but not opened"
+    assert r(cheaper=7) == "No one watching, cheaper elsewhere" and r(price=12.0) == "No one watching, over market"
+    assert r() == "No one watching" and r(market=None, others=0) == "No one watching"
+
+    # what a morning's numbers led to: only mornings a week or more ago count
+    snaps = [("2026-12-01", "a", None, None, 2), ("2026-12-01", "b", None, None, 0), ("2026-12-02", "b", 50, 3, 0),
+             ("2026-12-12", "a", None, None, 2)]
+    got = {s: (n, rate) for s, n, rate in insights.sign_rates(snaps, {"a": "2026-12-05", "b": "2026-12-20"}, today)}
+    assert got["2 or more watchers"] == (1, 1.0) and got["No watchers"] == (2, 0.0)
+    assert got["Under 5 views"] == (1, 0.0) and got["Seen under 100 times"] == (1, 0.0)
+
+    # you against other sellers: sold ÷ listing-weeks, new listings apart, and by price against the typical ask
+    others = [("k", "Raw", 8.0, True, "2026-12-03", "2026-12-10"), ("k", "Raw", 10.0, False, "2026-12-01", "2026-12-15"),
+              ("k", "Raw", 14.0, False, "2026-12-01", "2026-12-15"), ("k", "Raw", 9.0, False, "2026-12-05", "2026-12-05")]
+    pr = insights.peer_rates(others, {("k", "Raw"): 10.0}, {"k": "2026-12-01"},
+                             [("k", "Raw", 10.5, True, 7, False), ("k", "Raw", 15.0, False, 14, True)])
+    assert pr["new"] == {"sold": 1, "weeks": 1.0, "n": 1, "rate": 1.0} and pr["old"]["rate"] == 0 and pr["old"]["n"] == 2
+    assert abs(pr["you"]["rate"] - 1 / 3) < 1e-9
+    bands = {b["band"]: b for b in pr["bands"]}
+    assert bands["10 %+ under the typical price"]["others"] == 1.0 and bands["within 10 % of typical"]["you"] == 1.0
+    assert bands["30 %+ over"]["you_live"] == 1 and bands["30 %+ over"]["others"] == 0
+
+    # shop totals from eBay's day records, and eBay's comparison read wherever the fields sit
+    keys = ["LISTING_IMPRESSION_TOTAL", "LISTING_IMPRESSION_SEARCH_RESULTS_PAGE", "LISTING_VIEWS_TOTAL",
+            "LISTING_VIEWS_SOURCE_SEARCH_RESULTS_PAGE", "TRANSACTION"]
+    rec = lambda *v: {"metricValues": [{"value": x} for x in v]}
+    t = traffic.shop_totals(keys, [rec(1000, 800, 60, 16, 2), rec(1000, 800, 40, 16, 1)])
+    assert t == {"seen": 2000, "views": 100, "sales": 3, "ctr": 2.0, "conversion": 3.0}
+    assert traffic.shop_totals(keys, [])["conversion"] is None
+    rows, level = traffic.compare_rows({
+        "not_received": {"metricBenchmarks": [{"basis": "PEER_BENCHMARK", "rating": "VERY_HIGH", "metadata": {"benchmarkAverage": "0.9"}}]},
+        "standards": {"standardsProfiles": [{"program": "PROGRAM_US", "cycle": {"cycleType": "CURRENT"}, "standardsLevel": "TOP_RATED"},
+                                            {"program": "PROGRAM_UK", "cycle": {"cycleType": "CURRENT"}, "standardsLevel": "ABOVE_STANDARD"}]}})
+    assert rows == [("Item not received claims", "Very high", "0.9")] and level == "Above standard"
+    assert traffic.compare_rows(None) == ([], None)
+
+
+def test_search_position():
+    from core import rank
+    assert rank.query_for({"name": "Charizard ex", "number": "183/165", "language": "en"}) == "Charizard ex 183"
+    assert rank.query_for({"title": "N’s Reshiram 159/167 Journey Together NM Pokemon Card", "name": "NsReshiram",
+                           "number": ""}) == "N’s Reshiram 159"
+    assert rank.query_for({"title": "Galarian Articuno SWSH282 NM Pokemon Card"}) == "Galarian Articuno SWSH282"
+    assert rank.query_for({"name": "Pikachu", "number": "025", "language": "ja", "graded": True, "grader": "PSA",
+                           "grade": 10}) == "Pikachu 025 japanese PSA 10"
+    it = lambda i, p, ship=0: {"itemId": f"v1|{i}|0", "price": {"value": str(p)},
+                               "shippingOptions": [{"shippingCost": {"value": str(ship)}}]}
+    items = [it(1, 5, 1), it(2, 9), it(3, 3, 0.5), it(4, 4)]
+    assert rank.position(items, "4", 6.0) == (4, 1)          # 1 (£6) isn't cheaper than £6; 3 (£3.50) is
+    assert rank.position(items, "1", 6.0) == (1, 0) and rank.position(items, "9", 6.0) == (None, None)
+    assert [rank.band(x) for x in (1, 11, 61, 121, 200, None)] == [
+        "1: top 10", "2: rest of page 1", "3: page 2", "4: page 3", "5: page 4", "6: not in top 200"]
+    assert rank.why_low(5, 3000, 4, 2.0, 2.9, "Pikachu 033") is None                # on page 1: nothing to explain
+    w = rank.why_low(150, 3000, 120, 1.5, 2.9, "Pikachu 033")
+    assert w.startswith("120 of the 149 listings above it cost less") and "crowded search: 3,000" in w
+    assert rank.why_low(None, 500, None, 1.5, 2.9, "x").startswith("most copies of this card cost less")
+    assert "other signals" in rank.why_low(90, 300, 3, 20.0, 0.0, "x")
 
 
 if __name__ == "__main__":

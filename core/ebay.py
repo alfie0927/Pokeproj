@@ -317,7 +317,10 @@ def policies():
 
 def postage_for(price):
     """(postage policy id, £ the buyer pays for postage) for an item price: the tracked policy from
-    `tracked_over` up when one is chosen in Settings, otherwise the standard (letter) policy."""
+    `tracked_over` up when one is chosen in Settings, the cheap-card policy under `cheap_under` when one is chosen,
+    otherwise the standard (letter) policy."""
+    if db.setting("cheap_policy") and price is not None and price < float(db.setting("cheap_under")):
+        return db.setting("cheap_policy"), float(db.setting("postage_cheap"))
     if db.setting("tracked_policy") and price is not None and price >= float(db.setting("tracked_over")):
         return db.setting("tracked_policy"), float(db.setting("postage_tracked"))
     return db.setting("fulfillment_policy"), float(db.setting("postage"))

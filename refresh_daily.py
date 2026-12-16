@@ -75,12 +75,22 @@ def main():
              lambda r: f"{len(r[0])} listing(s) fixed")
         if db.setting("watcher_offers_auto"):
             step("weekly price drops / offers", lambda: errs(listing.markdowns(send=True)), lambda r: f"{r[1]} done")
+        step("cheapest under £5", lambda: errs(listing.cheapest_under(send=True)), lambda r: f"{len(r[0])} repriced")
         if db.setting("thank_buyers_auto"):
             step("thank-you messages", lambda: errs(listing.thank_buyers(send=True)), lambda r: f"{r[1]} sent")
         if db.setting("feedback_auto"):
             step("feedback for buyers", lambda: errs(listing.leave_feedback(send=True)), lambda r: f"{r[1]} left")
         step("buyer questions", listing.check_questions, lambda r: f"{len(r)} unanswered")
         step("listing views", lambda: __import__("core.traffic", fromlist=["x"]).refresh(), lambda r: r)
+
+        def patterns():   # which kinds of card sell: a pattern that is new since yesterday pops up as a notification
+            from core import insights
+            new = insights.daily()
+            if new:
+                deals.notify("PokéProj: new selling pattern", "; ".join(new[:2]))
+            return new
+        step("search positions", lambda: __import__("core.rank", fromlist=["x"]).refresh(), lambda r: r)
+        step("shop statistics", patterns, lambda r: f"{len(r)} new pattern(s)" + (": " + "; ".join(r) if r else ""))
     else:
         errors.append("not signed in to eBay: sales, price drops and messages skipped (run get_ebay_token.py)")
     if db.setting("label_auto"):

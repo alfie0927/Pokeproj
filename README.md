@@ -35,7 +35,7 @@ shown on the card view as an EU reference, and only fills in sealed-EV hit cards
 (labelled). Played (LP) prices use a multiplier learned from cards with both raw and played sales once 10 cards
 qualify (Settings until then). Every value says its basis, e.g. `sold ×7 (30 d, ebay)` or `asks ×22 (low quartile)`.
 
-**Keep it running daily** (Windows Task Scheduler; the registered task runs at 08:00, and only while you're logged on):
+**Keep it running daily** (Windows Task Scheduler; the registered task runs at 08:00, on mains or battery, and only while you're logged on):
 ```
 schtasks /create /sc daily /st 08:00 /tn PokeProjRefresh /tr "D:\pokeproj\.venv\Scripts\python.exe D:\pokeproj\refresh_daily.py"
 ```
@@ -47,14 +47,24 @@ app's sidebar, which also warns when no run happened for 26 hours):
    returned): the sale is taken off. A note says what happened (spreadsheet column F, List cards → Sold).
 2. **Relist cancelled orders**: a card whose order is cancelled before you post it goes back on eBay (same listing,
    same price). Returned cards wait for you on the *Needs you* page (check the card first).
-3. **Postage and Best Offer check**: £20+ listings on the tracked postage policy, the rest on the letter policy;
-   Best Offer answers every offer (accept from X % of the price, decline under it, never under your floor).
+3. **Postage and Best Offer check**: £20+ listings on the tracked postage policy, cards under £5 on the free-postage
+   policy ("Cards under 5 - free postage", Settings → cheap-card policy), the rest on the letter policy (£1.55, extra
+   cards in the same order post free); Best Offer answers every offer (accept from X % of the price, decline under it,
+   never under your floor).
+   **Cheapest under £5** (`listing.cheapest_rule`, also applied when you list a card): every card under £5 is priced
+   1p under the cheapest other copy on eBay UK (postage included), never under your profit floor (cost + 5 %, which
+   doesn't count the postage you now pay) and never lowered when the app knows neither cost nor market. When the
+   cheaper copies go, it rises back up to market (under £5). One eBay search per card each morning.
 4. **Weekly steps** (`listing.PLANS`): cards listed from 15 Dec 2026 start at 100 % of market (Settings); unsold a
    week → set to that day's market; then −5 %, −5 %; then watchers offered 5 % off every week. Cards listed before
    keep −5 %, −5 %, offer 5 %, then 10 % weekly. Neither looks at the profit floor.
 5. Thank-you messages, **positive feedback for buyers** (paid, nothing refunded or open), **buyer questions**
    (also every 15 minutes while the app runs; the app never answers), **listing views** (seen in search, opened,
-   watchers: List cards → Live), labels, spreadsheet, learning from posts.
+   watchers: List cards → Live; one row per live listing per morning is kept in `traffic_daily`), **shop
+   statistics** (a selling pattern that is new since yesterday pops up as a notification), **search positions**
+   (`core/rank.py`: each live card searched the way a buyer types it, Best Match order, one free Browse call per
+   card; your listing's place is kept in `rank_daily`), labels, spreadsheet,
+   learning from posts.
 
 Listing views and exact fees (eBay's payout records, incl. fee credits and return-label charges) need the
 `sell.analytics.readonly` and `sell.finances` permissions: run `.venv\Scripts\python get_ebay_token.py` once and
@@ -118,6 +128,16 @@ draft (defaults to NM). Tips: photograph straight-on, in focus, with the bottom 
   change moves the figure with the price.
 - **Needs you** — lists buyer questions waiting, cards back
   with you (Relist button) and open returns / not-received claims with eBay's respond-by date.
+- **Statistics** (`core/insights.py`, `ui/stats_charts.py`, read-only) — interactive charts that move on each
+  morning: where your listings come up in search (today and day by day, position against price, whether position
+  brings watchers), sales and listings per day, watchers per day, sell rate by price, the 25 listings doing
+  worst and any one listing's position, price and watchers over time. Below them: which kinds of card sell within a week against your other cards
+  (price band, condition, rarity, era, set, Pokémon; only differences bigger than luck), sell rate by listing age,
+  every listing unsold after a week with its sign and what it shows (looked at but cheaper elsewhere / over market
+  / fairly priced, hardly shown, shown but not opened, no one watching), what each morning's watchers and views led
+  to in the week after, and you against other sellers: listings sold per week and how price against the typical
+  asking price changes it (from the other sellers' listings the app follows for pricing), plus eBay's own
+  comparison with similar sellers and views → sales conversion once the analytics sign-in is done.
 - **To post** — paid orders still to dispatch, each card's photo, post-by date and **SEND TRACKED** on £20+ orders
   or when the buyer paid for tracking; below, dispatched orders that should have tracking but have none on eBay.
 - **Excel spreadsheet** (Settings): every card the app posts gets a row on the workbook's *Pokemon* sheet (A card,
