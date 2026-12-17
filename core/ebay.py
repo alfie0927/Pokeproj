@@ -551,12 +551,15 @@ def trading(call_name, inner):
 
 def awaiting_feedback():
     """Sales you haven't left the buyer feedback for yet: [{item_id, transaction_id, line, buyer}] (Trading
-    GetItemsAwaitingFeedback, read-only)."""
+    GetItemsAwaitingFeedback, read-only). eBay's list also holds sales where only the BUYER still owes feedback
+    (yours is in <FeedbackLeft>): those are left out."""
     out, page = [], 1
     while True:
         t = trading("GetItemsAwaitingFeedback", f"<Pagination><EntriesPerPage>200</EntriesPerPage>"
                                                 f"<PageNumber>{page}</PageNumber></Pagination>")
         for x in re.findall(r"<Transaction>(.*?)</Transaction>", t, re.S):
+            if "<FeedbackLeft>" in x:
+                continue
             buyer = re.search(r"<Buyer>.*?<UserID>(.*?)</UserID>", x, re.S)
             out.append({"item_id": xml_first(x, "ItemID"), "transaction_id": xml_first(x, "TransactionID"),
                         "line": xml_first(x, "OrderLineItemID"), "buyer": buyer and buyer[1]})

@@ -35,6 +35,14 @@ def page():
             "postage_cheap": c1.number_input("Cheap-card postage you charge buyers £", 0.0, 50.0,
                                              float(db.setting("postage_cheap")),
                                              help="Match the price in your cheap-card postage policy."),
+            "postage_cost": c1.number_input("Your cost to post a 2nd Class letter £", 0.0, 20.0,
+                                            float(db.setting("postage_cost")), 0.01,
+                                            help="Taken once per order from sold figures (spreadsheet column D). "
+                                                 "Tracked / next day / international orders: what the buyer paid."),
+            "packing_cost": c1.number_input("Packing cost per order £", 0.0, 20.0,
+                                            float(db.setting("packing_cost")), 0.01,
+                                            help="Sleeves, toploaders, envelope: taken once per order, however "
+                                                 "many cards are in it."),
             "ebay_username": c1.text_input("Your eBay username", db.setting("ebay_username"),
                                            help="Your own listings are excluded from 'cheapest listing'."),
             "stale_hours": c3.number_input("Refresh asking prices after (hours)", 1, 720, int(db.setting("stale_hours"))),

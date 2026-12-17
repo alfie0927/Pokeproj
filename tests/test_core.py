@@ -1,3 +1,4 @@
+import json
 """Plain-assert checks for the money/pricing logic. Run: .venv\\Scripts\\python tests\\test_core.py"""
 import sys
 from datetime import date
@@ -64,6 +65,40 @@ def test_target_price():
          "grader": None, "grade": None, "condition": "NM"}
     assert listing.price_draft(d, "market", 5) is None                   # your own figure: no eBay search
     assert (d["market"], d["price"], d["market_basis"]) == (100.0, listing.priced("market", 5, 100.0, None)[0], "your figure")
+
+
+def test_post_cost_for():
+    from core.prices import post_cost_for
+    o = lambda code, paid: {"fulfillmentStartInstructions": [{"shippingStep": {"shippingServiceCode": code}}],
+                            "pricingSummary": {"deliveryCost": {"value": str(paid), "currency": "GBP"}}}
+    assert post_cost_for(o("UK_RoyalMail2ndClassLetter", 0), 0.91, 2.9) == 0.91      # free postage, 2nd class
+    assert post_cost_for(o("UK_RoyalMail2ndClassLetter", 1.55), 0.91, 2.9) == 0.91
+    assert post_cost_for(o("UK_RoyalMailTracked", 2.9), 0.91, 2.9) == 2.9            # tracked: what the buyer paid
+    assert post_cost_for(o("UK_RoyalMailNextDay", 3.9), 0.91, 2.9) == 3.9
+    assert post_cost_for(o("UK_RoyalMailTracked", 0), 0.91, 2.9) == 2.9              # nothing paid: tracked cost
+    assert post_cost_for({}, 0.91, 2.9) == 0.91
+    from core.prices import net_share
+    # 5 cards in one order, £10 paid, 91p post + 15p packing taken ONCE and shared by price: £1 card gets 1/10 of it
+    assert net_share(10.0, 0.91 + 0.15, 1.0, 10.0) == 0.89
+    assert round(sum(net_share(10.0, 1.06, p, 10.0) for p in (1, 2, 2, 2, 3)), 2) == 8.94
+
+
+def test_sheet_lot_shares():
+    db = _fresh_db()
+    from core import sheet
+    add = lambda st, d: db.run("INSERT INTO drafts (status, listing_id, data_json) VALUES (?, '1', ?)", (st, json.dumps(d)))
+    add("posted", {"lot": True, "title": "30th Celebration Pikachu Lot x2", "price": 3.0})
+    lot = db.q("SELECT MAX(id) m FROM drafts")[0]["m"]
+    for p in (1.0, 2.0):
+        add("ended", {"name": "Pikachu", "number": "025/128", "set_name": "30th Celebration", "price": p,
+                      "bundled_into": lot, "title": "Pikachu 025/128 30th Celebration"})
+    its = sheet.items()
+    assert [i["listing"] for i in its] == [1.0, 2.0] and all("lot" in i["note"] for i in its)   # lot itself: no row
+    db.run("UPDATE drafts SET data_json=? WHERE id=?", (json.dumps({"lot": True, "title": "x Pikachu", "price": 3.0,
+                                                                    "sold_net": 1.5, "sold_gross": 3.0}), lot))
+    assert [i["sold"] for i in sheet.items()] == [0.5, 1.0]                                      # sale shared by price
+    assert sheet.split(24.99, [1.0] * 20)[-1] == 1.24 and round(sum(sheet.split(24.99, [1.0] * 20)), 2) == 24.99
+    assert sheet.split(None, [1, 2]) == [None, None]
 
 
 def test_tracked_postage():

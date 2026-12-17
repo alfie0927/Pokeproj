@@ -678,6 +678,16 @@ def _finances(order_id):
 _fin_ok = None
 
 
+def post_cost_for(order, letter, tracked):
+    """Pure. What posting this order cost you: `letter` (Settings: posting cost) when it went 2nd Class letter,
+    otherwise (tracked, next day, international) what the buyer paid for postage, else `tracked`."""
+    code = (((order.get("fulfillmentStartInstructions") or [{}])[0].get("shippingStep") or {})
+            .get("shippingServiceCode") or "UK_RoyalMail2ndClassLetter")
+    if code == "UK_RoyalMail2ndClassLetter":
+        return letter
+    return _gbp((order.get("pricingSummary") or {}).get("deliveryCost")) or tracked
+
+
 def line_net(order, line, post_cost):
     """Pure. One line's share of what eBay paid you for the order before any refund (net_share), less this line's
     share of what the refunds took back. totalDueSeller is already after refunds, so they're added back first."""
@@ -773,7 +783,9 @@ def sync_own_sales(days=90):
                 db.run("UPDATE inventory SET status='listed', sold_price=NULL, sold_at=NULL WHERE id=?", (d["inventory_id"],))
         else:
             share = (_gbp(li.get("total")) or gross) / (_gbp((o.get("pricingSummary") or {}).get("total")) or 1.0)
-            net = 0.0 if kind == "gone" else round((fin[0] - post_cost) * share, 2) if fin else line_net(o, li, post_cost)
+            pc = post_cost_for(o, post_cost, float(db.setting("postage_tracked") or 0) or post_cost) \
+                + float(db.setting("packing_cost") or 0)   # once per order, shared by its cards like postage
+            net = 0.0 if kind == "gone" else round((fin[0] - pc) * share, 2) if fin else line_net(o, li, pc)
             if old_net is not None and abs(old_net - net) > 0.005:
                 d.setdefault("sold_was", []).append(old_net)
             d.update(sold_gross=gross, sold_at=sold_at, sold_net=net)

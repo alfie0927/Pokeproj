@@ -100,7 +100,9 @@ DEFAULTS = {
     "eur_gbp": 0.85,               # Cardmarket EU reference only (shown, never used for prices)
     "usd_gbp": 0.75,               # TCGplayer market prices -> £ (One Piece card values in Sealed EV)
     "browse_budget": 4500,
-    "postage_cost": 1.55,          # what posting a card costs YOU when you resell it (deal profit)
+    "packing_cost": 0.15,          # sleeves, toploaders, envelope: taken once per order from the sold figures
+    "postage_cost": 0.91,          # what posting a 2nd Class letter costs YOU (sold figures, deal profit); tracked
+                                   # orders: what the buyer paid for postage (prices.post_cost_for)
     "sell_fee_pct": 0.0,           # selling fee % (UK private sellers: 0; buyers pay eBay's protection fee)
     "deal_min_profit": 0.0,        # hide deals below this £ profit
     "deal_alert": True,            # beep + Windows notification when a deal lands

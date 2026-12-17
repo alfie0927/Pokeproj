@@ -73,15 +73,43 @@ def items():
     figures the app recorded before a refund changed them; note = what happened (column F).
     A listing taken down unsold is left out: it never gets a row (or a price update) in the sheet again."""
     out = []
-    for r in db.q("SELECT id, status, data_json FROM drafts WHERE status IN ('posted', 'ended') AND listing_id IS NOT NULL"):
-        d = json.loads(r["data_json"])
-        if r["status"] == "ended" and d.get("sold_net") is None and not d.get("back"):
+    rows = [(r, json.loads(r["data_json"])) for r in
+            db.q("SELECT id, status, data_json FROM drafts WHERE status IN ('posted', 'ended') AND listing_id IS NOT NULL")]
+    lots = {r["id"]: d for r, d in rows if d.get("lot")}
+    members = {}   # a card sold in a lot: its row shows its share of the lot's price / sale, by its own last price
+    for r, d in rows:
+        if d.get("bundled_into") in lots:
+            members.setdefault(d["bundled_into"], []).append((r["id"], float(d.get("price") or 0)))
+    shares = {}    # draft id -> {field: its share}, shares adding up to the lot's figure to the penny
+    for lot_id, ms in members.items():
+        for k in ("price", "sold_net", "sold_gross"):
+            for (did, _), v in zip(ms, split(lots[lot_id].get(k), [w for _, w in ms])):
+                shares.setdefault(did, {})[k] = v
+    for r, d in rows:
+        if d.get("lot"):
+            continue   # the lot itself has no row: its cards' rows carry it
+        if d.get("bundled_into") in lots:
+            lot = lots[d["bundled_into"]]
+            d = {**d, **shares[r["id"]], "sold_was": [], "back": None,
+                 "note": f"In the 30th Celebration Pikachu lot PP-{d['bundled_into']} (£{lot.get('price'):.2f})"
+                 if "Pikachu" in (lot.get("title") or "") else f"In lot PP-{d['bundled_into']} (£{lot.get('price'):.2f})"}
+        elif r["status"] == "ended" and d.get("sold_net") is None and not d.get("back"):
             continue
         auto = card_label({**d, "title": None}) if d.get("name") and d.get("number") else None
         out.append({"sku": f"PP-{r['id']}", "name": card_label(d), "auto": auto, "listing": d.get("price"),
                     "sold": d.get("sold_net"), "gross": d.get("sold_gross"), "add": bool(d.get("to_sheet")),
                     "was": d.get("sold_was") or [], "note": d.get("note"), "back": bool(d.get("back"))})
     return out
+
+
+def split(total, weights):
+    """Pure. `total` £ shared by weights, rounded to pennies that add up to it exactly (the last share takes the
+    rounding). None stays None for every share."""
+    if total is None:
+        return [None] * len(weights)
+    s = sum(weights) or 1
+    out = [round(total * w / s, 2) for w in weights[:-1]]
+    return out + [round(total - sum(out), 2)] if weights else []
 
 
 def match_key(s):
@@ -163,6 +191,13 @@ def plan(rows, items, first_row=FIRST_ROW):
     return writes, sells, kept
 
 
+def _save(wb):
+    """wb.Save(), whichever way pywin32 bound it: late-bound COM runs a no-argument method as soon as it's read
+    and hands back its result (True), so it's only called when it's still a method."""
+    s = wb.Save
+    return s() if callable(s) else s
+
+
 def _retry(fn, wait=120):
     """Excel answers 'call was rejected' (RPC_E_CALL_REJECTED / SERVERCALL_RETRYLATER) while it's busy, e.g.
     refreshing the workbook's stock data on open: try again for up to `wait` seconds."""
@@ -213,7 +248,7 @@ def sync():
                 for row, v in sells:
                     _sell(xl, wb, ws, row, v)
                 if opened or writes or sells:   # open in Excel too: saved, your own unsaved edits with it
-                    _retry(wb.Save)
+                    _retry(lambda: _save(wb))
             finally:
                 if opened:
                     _retry(lambda: wb.Close(False))

@@ -42,7 +42,9 @@ schtasks /create /sc daily /st 08:00 /tn PokeProjRefresh /tr "D:\pokeproj\.venv\
 Each morning, step by step (one failing doesn't stop the rest; problems pop up as a Windows notification and in the
 app's sidebar, which also warns when no run happened for 26 hours):
 1. **Sales, refunds and returns**: every order changed in the last 90 days is re-read, so a refund, return or
-   cancellation after a sale is caught. Part refund: the sold figure drops by it. Card gone (not received, refunded
+   cancellation after a sale is caught. Sold figure = what eBay pays you, less posting (91p for a 2nd Class letter;
+   tracked, next day and international: what the buyer paid for postage) and 15p packing, both once per order and
+   shared by its cards by price (Settings). Part refund: the sold figure drops by it. Card gone (not received, refunded
    without a return, cancelled after posting): sold figure 0. Card back (order cancelled before posting, or
    returned): the sale is taken off. A note says what happened (spreadsheet column F, List cards → Sold).
 2. **Relist cancelled orders**: a card whose order is cancelled before you post it goes back on eBay (same listing,
