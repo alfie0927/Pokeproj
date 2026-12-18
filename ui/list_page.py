@@ -459,7 +459,10 @@ def details_changed(did, reprice=False, status=None, wkey=None, field=None):
             d["variant"], d["variant_shown"] = vision.foil_variant(row["front_path"], cc)
     if auto_title:
         d["title"] = listing.title_for(d)
-    if listing.needs_reprice(old_price, price, changed_card, changed_cond or changed_own or changed_stamp, reprice):
+    typed_before = bool(d.get("price_typed"))   # your own market figure asks for a price from it, like Re-price now
+    listing.note_typed_price(d, old_price, price, reprice or changed_own)
+    if listing.needs_reprice(old_price, price, changed_card, changed_cond or changed_stamp, reprice or changed_own,
+                             typed_before):
         strat = d.get("strategy") or db.setting("strategy")
         listing.price_draft(d, strat, listing.default_pct(strat))
     d["aspects"] = listing.aspects_for(d)

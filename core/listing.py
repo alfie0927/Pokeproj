@@ -126,11 +126,20 @@ def cond_key(graded, grader, grade, condition):
     return (True, grader, str(grade)) if graded else (False, condition or "NM")
 
 
-def needs_reprice(old, new_price, changed_card, changed_cond, reprice_clicked):
-    """Pure. Recompute the price? Always on 'Save & re-price'; on a card/condition change only if the user
-    didn't type their own price in the same save (a typed price always wins)."""
+def needs_reprice(old, new_price, changed_card, changed_cond, reprice_clicked, typed_before=False):
+    """Pure. Recompute the price? Always on 'Re-price now'; on a card/condition change only if you haven't typed
+    your own price, in this save or any earlier one (typed_before: the draft's price_typed). Fields save one at a
+    time, so a price typed before ticking Sealed or changing the condition must still win."""
     typed = abs((new_price or 0) - (old or 0)) > 0.004
-    return reprice_clicked or ((changed_card or changed_cond) and not typed)
+    return reprice_clicked or ((changed_card or changed_cond) and not typed and not typed_before)
+
+
+def note_typed_price(d, old, new_price, reprice_clicked):
+    """A price you type is remembered on the draft (price_typed) until you press Re-price now."""
+    if reprice_clicked:
+        d.pop("price_typed", None)
+    elif abs((new_price or 0) - (old or 0)) > 0.004:
+        d["price_typed"] = True
 
 
 def cost_of(d):
@@ -316,7 +325,9 @@ def apply_grid_row(d, title, condition, price, strategy, pct):
     d["price"] = price
     if changed_cond:
         set_condition(d, condition)
-    if needs_reprice(old_price, price, False, changed_cond, False):
+    typed_before = bool(d.get("price_typed"))
+    note_typed_price(d, old_price, price, False)
+    if needs_reprice(old_price, price, False, changed_cond, False, typed_before):
         price_draft(d, strategy, pct)
     d["aspects"] = aspects_for(d)
     return d

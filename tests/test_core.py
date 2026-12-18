@@ -147,6 +147,14 @@ def test_draft_save_keeps_typed_price():
     assert nr(13.03, 13.03, False, True, False)          # condition changed, price untouched: re-price
     assert not nr(13.03, 11.50, False, True, False)      # condition changed AND typed price: typed wins
     assert nr(13.03, 11.50, False, False, True)          # 'Save & re-price' clicked: re-price
+    # fields save one at a time: £3 typed, THEN Sealed ticked (PP-613 went up at £50.07 this way): £3 stays
+    d = {"price": 50.07}
+    listing.note_typed_price(d, 50.07, 3.0, False)
+    assert d["price_typed"] and not nr(3.0, 3.0, False, True, False, d["price_typed"])
+    listing.note_typed_price(d, 3.0, 3.0, False)         # a later save that doesn't touch the price: still yours
+    assert d["price_typed"]
+    listing.note_typed_price(d, 3.0, 3.0, True)          # Re-price now: the app's price again
+    assert "price_typed" not in d and nr(3.0, 3.0, False, True, False, False)
 
 
 def test_parse_search():
