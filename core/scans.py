@@ -83,8 +83,9 @@ def _size(page):
 
 
 def _crop_page(page, size):
+    """([card images], [what looks wrong with each cut, '' when fine])."""
     W, H = size
-    return card_fit.crop_page(page, W, H, W / 63.0, refine=False)[0]
+    return card_fit.crop_page(page, W, H, W / 63.0, refine=False)
 
 
 def _natural(label):
@@ -109,10 +110,9 @@ def crop_sheets(sheets):
             sa, sb = _size(pa), _size(pb)
             W = max(sa[0], sb[0])
             size = (W, max(card_fit.page_height(p, W, max(sa[1], sb[1])) for p in (pa, pb)))
-            ca = _crop_page(pa, size)
-            cb = _crop_page(pb, size)
+            (ca, wa), (cb, wb) = _crop_page(pa, size), _crop_page(pb, size)
             if sameness(ca) > sameness(cb):          # the backs page came first
-                ca, cb, la, lb = cb, ca, lb, la
+                ca, cb, la, lb, wa, wb = cb, ca, lb, la, wb, wa
             if len(ca) != len(cb):
                 notes.append(f"{la} + {lb}: found {len(ca)} fronts but {len(cb)} backs, so these pages were left "
                              "out. Check nothing on that page is covered or off the glass, or add those cards as "
@@ -121,11 +121,22 @@ def crop_sheets(sheets):
             for k, (f, b) in enumerate(zip(ca, cb), 1):
                 out.append((f"{la} card {k}", png(f), png(b)))
                 cuts += [f, b]
+                for side, why in (("front", wa[k - 1]), ("back", wb[k - 1])):
+                    if why:   # the cut didn't sit on its card: always said, and on the draft too (CROP_FLAGS)
+                        _flag(out[-1][1], f"{side}: {why}")
+                        notes.append(f"{la} card {k}: the {side} cut-out looks off ({why}). Check it, or add that "
+                                     "card as single photos")
     notes += check_cuts(out, cuts)
     return out, notes
 
 
 CROP_FLAGS = {}   # md5 of a front PNG -> what Claude saw wrong with that card's cut; read by listing.import_pairs
+
+
+def _flag(front_png, msg):
+    import hashlib
+    key = hashlib.md5(front_png).hexdigest()
+    CROP_FLAGS[key] = (CROP_FLAGS.get(key, "") + "; " if key in CROP_FLAGS else "") + msg
 
 
 def check_cuts(out, cuts):
@@ -143,8 +154,7 @@ def check_cuts(out, cuts):
     for i, problem in sorted(bad.items()):
         label, front = out[i // 2][0], out[i // 2][1]
         msg = f"{'front' if i % 2 == 0 else 'back'}: {problem}"
-        key = hashlib.md5(front).hexdigest()
-        CROP_FLAGS[key] = (CROP_FLAGS.get(key, "") + "; " if key in CROP_FLAGS else "") + msg
+        _flag(front, msg)
         notes.append(f"{label}: the cut-out looks wrong ({msg}). Check it, or add that card as single photos")
     return notes
 

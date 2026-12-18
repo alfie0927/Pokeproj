@@ -255,6 +255,61 @@ def filled(page, found, W, H, bg, f=4):
     return out
 
 
+def _rect_sums(ii, x0, y0, x1, y1):
+    """Card pixels in axis-aligned boxes (arrays of edges, clipped to the page) from an integral image, and areas."""
+    h, w = ii.shape[0] - 1, ii.shape[1] - 1
+    x0, x1 = np.clip(np.rint(x0), 0, w).astype(int), np.clip(np.rint(x1), 0, w).astype(int)
+    y0, y1 = np.clip(np.rint(y0), 0, h).astype(int), np.clip(np.rint(y1), 0, h).astype(int)
+    return ii[y1, x1] - ii[y0, x1] - ii[y1, x0] + ii[y0, x0], np.maximum((x1 - x0) * (y1 - y0), 1)
+
+
+def box_fit(ii, cx, cy, w, h, ring):
+    """How well a w x h box at (cx, cy) sits on one card in a card mask (integral image ii, same scale): the share of
+    the box that is card, less the share of a `ring` px band just outside it that is card. A box on its card scores
+    near 1 (card inside, background or a gap outside); one half on the backing sheet, or cutting into the card,
+    scores far lower."""
+    s_in, a_in = _rect_sums(ii, cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
+    s_out, a_out = _rect_sums(ii, cx - w / 2 - ring, cy - h / 2 - ring, cx + w / 2 + ring, cy + h / 2 + ring)
+    return s_in / a_in - (s_out - s_in) / np.maximum(a_out - a_in, 1)
+
+
+def _best_box(ii, cx, cy, w, h, reach=0.25):
+    """Pure. Within `reach` of the card's size around (cx, cy), at the mask's scale: (best x, best y, its box_fit,
+    box_fit at (cx, cy)). Ties stay put."""
+    ring = max(3.0, 0.04 * w)
+    dx, dy = np.arange(-reach * w, reach * w + 1), np.arange(-reach * h, reach * h + 1)
+    X, Y = np.meshgrid(cx + dx, cy + dy)
+    fit_ = box_fit(ii, X, Y, w, h, ring)
+    k = np.unravel_index(int(np.argmax(fit_ - 1e-4 * np.hypot(X - cx, Y - cy))), fit_.shape)
+    return float(X[k]), float(Y[k]), float(fit_[k]), float(box_fit(ii, np.array(cx), np.array(cy), w, h, ring))
+
+
+def recentre(mk, c, W, H, f=4):
+    """Pure. A found card (cx, cy, deg, ...) moved, within a quarter of the card's size, to where a card-sized box
+    best sits on card in the mask `mk` (1/f scale): box_fit. find_cards places a card by its edges alone, so a
+    strong edge that isn't the card's (the white strip at the top of a scan, the backing sheet's border) can drag
+    the box a third of a card off a black-bordered card on a dark sheet (Mew V, 18 Dec); fit() only fine-tunes
+    +-32 px."""
+    ii = cv2.integral(mk.astype(np.uint8)).astype(np.int64)
+    x, y, _, _ = _best_box(ii, c[0] / f, c[1] / f, W / f, H / f)
+    return (x * f, y * f, *c[2:])
+
+
+def bad_cut(ii, corners, f):
+    """'' for a cut that sits on its card, else what's wrong: a card-sized box more than a twentieth of a card
+    away sits clearly better on card in the mask (box_fit), so this cut is off its card. Checked on every cut,
+    so a bad one is never passed silently."""
+    c = np.asarray(corners, float) / f
+    cx, cy = c.mean(0)
+    w = (np.linalg.norm(c[1] - c[0]) + np.linalg.norm(c[2] - c[3])) / 2
+    h = (np.linalg.norm(c[3] - c[0]) + np.linalg.norm(c[2] - c[1])) / 2
+    x, y, best, here = _best_box(ii, cx, cy, w, h)
+    if best - here < 0.1 or np.hypot((x - cx) / w, (y - cy) / h) < 0.05:
+        return ""
+    way = [d for d, v in (("right", (x - cx) / w), ("left", (cx - x) / w),   # page directions; the cut is turned
+                          ("down", (y - cy) / h), ("up", (cy - y) / h)) if v > 0.03]   # 180 degrees afterwards
+    return f"it sits about {max(abs(x - cx) / w, abs(y - cy) / h):.0%} of a card off the card ({' and '.join(way)} on the scan)"
+
 def page_height(page, W, H, found=None, bg=None, ex=None):
     """The card height on this scan: H refined within 3% on up to 5 of its cards."""
     bg = edge.bg_colour(page) if bg is None else bg
@@ -265,15 +320,17 @@ def page_height(page, W, H, found=None, bg=None, ex=None):
 
 
 def crop_page(page, W, H, ppm, refine=True):
-    """([card images] in grid order, [True where the crop is worth a look]). Any number of cards: a box that's mostly
-    empty background is dropped before anything is measured from it. A crop is worth a look when neither of two
-    opposite sides could be seen (both touch neighbours), so the card's place that way rests on the size alone."""
+    """([card images] in grid order, [what looks wrong with each cut, '' when fine: bad_cut]). Any number of cards:
+    a box that's mostly empty background is dropped before anything is measured from it. Each box is re-centred on
+    the card mask (recentre) before fit() fine-tunes it."""
     bg = edge.bg_colour(page)
-    found = find_cards(page, W, H, bg)
+    small = cv2.resize(page, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA)
+    mk = edge.card_mask(small, bg)
+    found = [recentre(mk, c, W, H) for c in find_cards(page, W, H, bg)]
     with ThreadPoolExecutor(4) as ex:   # OpenCV lets the threads run side by side
         if refine:
             H = page_height(page, W, H, found, bg, ex)
         found = grid_order(found, H)
         fits = list(ex.map(lambda c: fit(page, c[0], c[1], W, H, bg, c[2]), found))
-    unsure = [not (s["L"] or s["R"]) or not (s["T"] or s["B"]) for _, s in fits]
-    return [cut(page, corners, ppm) for corners, _ in fits], unsure
+    ii = cv2.integral(mk.astype(np.uint8)).astype(np.int64)
+    return [cut(page, corners, ppm) for corners, _ in fits], [bad_cut(ii, corners, 4) for corners, _ in fits]

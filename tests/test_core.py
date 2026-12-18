@@ -101,6 +101,22 @@ def test_sheet_lot_shares():
     assert sheet.split(None, [1, 2]) == [None, None]
 
 
+def test_crop_recentre_and_check():
+    import cv2
+    import numpy as np
+    from core import card_fit
+    mk = np.zeros((400, 300), np.uint8)
+    mk[100:300, 80:220] = 1                     # one card, 140 x 200 (at 1/4 scale)
+    mk[0:6, :] = 1                              # the white strip at the top of a scan: an edge that isn't a card
+    W, H, f = 140 * 4, 200 * 4, 4
+    c = card_fit.recentre(mk, (150 * f, 174 * f, 0.0, 1.0), W, H, f)      # found 74 px (a third of a card) too high
+    assert abs(c[0] / f - 150) <= 1 and abs(c[1] / f - 200) <= 1 and c[2:] == (0.0, 1.0)
+    ii = cv2.integral(mk).astype(np.int64)
+    box = lambda cx, cy: [(cx - 70, cy - 100), (cx + 70, cy - 100), (cx + 70, cy + 100), (cx - 70, cy + 100)]
+    assert card_fit.bad_cut(ii, [(x * f, y * f) for x, y in box(150, 200)], f) == ""
+    assert "down" in card_fit.bad_cut(ii, [(x * f, y * f) for x, y in box(150, 174)], f)  # Mew V's old cut: card lies lower
+
+
 def test_tracked_postage():
     db = _fresh_db()
     from core import ebay
